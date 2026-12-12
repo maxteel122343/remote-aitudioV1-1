@@ -1,0 +1,8 @@
+{
+  "name": "Remix careerhub-v1-aistudio",
+  "description": "Imported from GitHub: maxteel122343/careerhub-v1-aistudio",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

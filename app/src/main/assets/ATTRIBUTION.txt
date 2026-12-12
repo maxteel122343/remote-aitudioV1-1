@@ -1,0 +1,14 @@
+CareerHub V1 — Atribuicao de Fontes e Licencas
+
+1. Diretorio de empresas remotas (assets/companies.json):
+   Baseado em remoteintech/remote-jobs (fork maxteel122343/remote-jobs).
+   Licenca ISC / MIT / SIL conforme repositorio de origem.
+   Uso exclusivo como diretorio informativo de empresas; nao comprova vagas abertas no momento.
+
+2. Catalogo de Job Boards (assets/job_boards.json):
+   Baseado em rogerluan/JobList (fork maxteel122343/JobList).
+   Uso como catalogo de referencia de sites de vagas (incluindo secao brasileira).
+
+3. Feeds publicos de vagas remotas (consulta online opcional):
+   - Remotive Public API (https://remotive.com/api/remote-jobs)
+   - Himalayas Public API (https://himalayas.app/jobs/api)
