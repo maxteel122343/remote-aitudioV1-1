@@ -14,7 +14,7 @@ function createBaseEnv(overrides: Partial<Env> = {}): Env {
     SUPABASE_URL: 'https://supabase.test',
     SUPABASE_ANON_KEY: 'public-anon-key-test',
     ALLOWED_ORIGINS: ALLOWED_ORIGIN,
-    WORKERS_AI_MODEL: '@cf/meta/llama-3.1-8b-instruct',
+    WORKERS_AI_MODEL: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
     RATE_LIMITER: {
       async limit() {
         return { success: true };
@@ -59,9 +59,19 @@ async function withMockedAuthFetch<T>(fn: (observedRateKeys: string[]) => Promis
 }
 
 test('rejects image/embedding models and accepts multilingual text models', () => {
-  assert.equal(isAllowedTextModel('@cf/meta/llama-3.1-8b-instruct'), true);
+  assert.equal(isAllowedTextModel('@cf/meta/llama-3.3-70b-instruct-fp8-fast'), true);
   assert.equal(isAllowedTextModel('@cf/stabilityai/stable-diffusion-xl-base-1.0'), false);
   assert.equal(isAllowedTextModel('@cf/baai/bge-base-en-v1.5'), false);
+});
+
+test('health endpoint uses the available text model when no model is configured', async () => {
+  const env = createBaseEnv();
+  delete env.WORKERS_AI_MODEL;
+
+  const res = await worker.fetch(new Request('https://worker.test/api/health'), env);
+  const data = (await res.json()) as { model: string };
+
+  assert.equal(data.model, '@cf/meta/llama-3.3-70b-instruct-fp8-fast');
 });
 
 test('CORS rejects unauthorized browser Origin with 403 and omits Allow-Origin', async () => {

@@ -49,7 +49,7 @@ Copie `.env.example` para `.env` localmente (arquivo ja ignorado no `.gitignore`
 - `CLOUDFLARE_API_TOKEN`
 - `SUPABASE_URL` (necessaria no Worker para validar JWT via `/auth/v1/user`)
 - `SUPABASE_ANON_KEY` (necessaria no Worker para chamar `/auth/v1/user`)
-- `WORKERS_AI_MODEL` (padrao `@cf/meta/llama-3.1-8b-instruct` em `wrangler.toml`)
+- `WORKERS_AI_MODEL` (padrao `@cf/meta/llama-3.3-70b-instruct-fp8-fast` em `wrangler.toml`)
 - `ALLOWED_ORIGINS` (lista separada por virgula das origens Web autorizadas)
 - Binding `RATE_LIMITER` (`[[unsafe.bindings]]` `type = "ratelimit"` em `worker/wrangler.toml`)
 
