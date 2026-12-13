@@ -18,6 +18,7 @@ Execute os arquivos abaixo **exatamente nesta ordem**:
 1. `supabase/migrations/0001_careerhub_v1_schema.sql` — tabelas de catalogo, tabelas privadas por usuario, indices, constraints e triggers `updated_at`.
 2. `supabase/migrations/0002_rls_and_storage.sql` — ativacao de Row Level Security (RLS), politicas por `auth.uid()` e criacao do bucket privado `resumes` com limite de 10 MB e MIME types permitidos (`application/pdf` e `.docx`).
 3. `supabase/migrations/0003_account_deletion_rpc.sql` — funcoes `export_my_careerhub_data()` e `delete_my_careerhub_data()` com `SECURITY INVOKER`.
+4. `supabase/migrations/0004_job_expiration_and_rls_hardening.sql` — colunas `expires_at`, `closed_at` e `last_check_status` em `public.jobs`, bloqueio explicito de escrita em tabelas de catalogo por `anon`/`authenticated`, `SET search_path = public, auth` nas funcoes e profundidade estrita de pasta (`<uid>/<arquivo>`) no bucket `resumes`.
 
 ### Via Supabase CLI
 
@@ -32,6 +33,7 @@ supabase db push
 2. Copie e execute o conteudo integral de `supabase/migrations/0001_careerhub_v1_schema.sql`.
 3. Copie e execute o conteudo integral de `supabase/migrations/0002_rls_and_storage.sql`.
 4. Copie e execute o conteudo integral de `supabase/migrations/0003_account_deletion_rpc.sql`.
+5. Copie e execute o conteudo integral de `supabase/migrations/0004_job_expiration_and_rls_hardening.sql`.
 
 ## 3. Variaveis de ambiente (sem expor segredos)
 
@@ -64,5 +66,5 @@ LIVE_RLS_TEST=1 node --test supabase/tests/rls_verification.mjs
 
 O teste confirma que:
 - Usuario A grava perfil, candidatura, busca salva e documento em `resumes/<uid_a>/...`;
-- Usuario B nao consegue ler, atualizar ou excluir registros nem gerar URL assinada dos arquivos do Usuario A;
-- Usuario anonimo le apenas tabelas de catalogo, nunca tabelas privadas.
+- Usuario B nao consegue ler, inserir em nome do Usuario A, gerar URL assinada, fazer upload na pasta do Usuario A ou excluir arquivos do Usuario A;
+- Usuario autenticado e anonimo nao conseguem escrever em tabelas de catalogo (`public.jobs`), e anonimo nao le tabelas privadas.

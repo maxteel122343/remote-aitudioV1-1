@@ -6,7 +6,20 @@ export interface ExtractedResumeResult {
   errorDetail: string;
 }
 
-const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
+export const MAX_RESUME_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_INFLATED_BYTES = 8 * 1024 * 1024; // 8 MB zip/flate bomb guard
+const MAX_ZIP_ENTRIES = 500;
+
+export function hasPdfMagicHeader(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 5) return false;
+  const head = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(bytes.byteLength, 1024)));
+  return head.includes('%PDF-');
+}
+
+export function hasDocxZipHeader(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 30) return false;
+  return readUint32LE(bytes, 0) === 0x04034b50;
+}
 
 export function validateResumeFileMeta(fileName: string, mimeType: string, byteLength: number): {
   valid: boolean;
@@ -16,18 +29,22 @@ export function validateResumeFileMeta(fileName: string, mimeType: string, byteL
   if (byteLength <= 0) {
     return { valid: false, format: 'UNKNOWN', errorDetail: 'Arquivo vazio.' };
   }
-  if (byteLength > MAX_FILE_BYTES) {
+  if (byteLength > MAX_RESUME_FILE_BYTES) {
     return { valid: false, format: 'UNKNOWN', errorDetail: 'O arquivo excede o limite de 10 MB.' };
   }
-  const lower = fileName.toLowerCase();
-  const mime = mimeType.toLowerCase();
-  const isDocx = lower.endsWith('.docx') || mime.includes('wordprocessingml');
-  const isPdf = lower.endsWith('.pdf') || mime === 'application/pdf';
+  const lower = fileName.trim().toLowerCase();
+  const mime = mimeType.trim().toLowerCase();
+  const isDocx =
+    lower.endsWith('.docx') &&
+    (mime === '' || mime === 'application/octet-stream' || mime.includes('wordprocessingml'));
+  const isPdf =
+    lower.endsWith('.pdf') &&
+    (mime === '' || mime === 'application/octet-stream' || mime === 'application/pdf');
   if (!isDocx && !isPdf) {
     return {
       valid: false,
       format: 'UNKNOWN',
-      errorDetail: 'Formato nao suportado. Envie apenas PDF ou DOCX, ou cole o texto manualmente.',
+      errorDetail: 'Formato nao suportado. Envie apenas PDF ou DOCX com MIME compativel, ou cole o texto manualmente.',
     };
   }
   return { valid: true, format: isPdf ? 'PDF' : 'DOCX' };
@@ -45,10 +62,30 @@ async function inflateBytes(compressed: Uint8Array, format: 'deflate' | 'deflate
   try {
     const ds = new DecompressionStream(format);
     const writer = ds.writable.getWriter();
-    await writer.write(compressed);
+    await writer.write(compressed.slice().buffer);
     await writer.close();
-    const out = await new Response(ds.readable).arrayBuffer();
-    return new Uint8Array(out);
+    const reader = ds.readable.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > MAX_INFLATED_BYTES) {
+          await reader.cancel();
+          return null;
+        }
+        chunks.push(value);
+      }
+    }
+    const merged = new Uint8Array(total);
+    let pos = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, pos);
+      pos += chunk.byteLength;
+    }
+    return merged;
   } catch {
     return null;
   }
@@ -74,11 +111,12 @@ function extractTextFromWordXml(xml: string): string {
     .trim();
 }
 
-export async function extractTextFromDocxBytes(bytes: Uint8Array): Promise<string> {
-  // Parse ZIP local file headers or central directory
+export async function extractTextFromDocxBytes(bytes: Uint8Array): Promise<{ hasWordDocument: boolean; text: string }> {
   let offset = 0;
+  let entries = 0;
   const decoder = new TextDecoder('utf-8', { fatal: false });
-  while (offset + 30 <= bytes.length) {
+  while (offset + 30 <= bytes.length && entries < MAX_ZIP_ENTRIES) {
+    entries++;
     const sig = readUint32LE(bytes, offset);
     if (sig !== 0x04034b50) break;
     const flags = readUint16LE(bytes, offset + 6);
@@ -88,10 +126,11 @@ export async function extractTextFromDocxBytes(bytes: Uint8Array): Promise<strin
     const extraLen = readUint16LE(bytes, offset + 28);
     const nameStart = offset + 30;
     const nameEnd = nameStart + nameLen;
+    if (nameEnd > bytes.length) break;
     const entryName = decoder.decode(bytes.subarray(nameStart, nameEnd));
     const dataStart = nameEnd + extraLen;
+    if (dataStart > bytes.length) break;
 
-    // Handle streaming ZIPs with bit 3 data descriptor if compSize is 0
     if ((flags & 0x08) !== 0 && compSize === 0) {
       let scan = dataStart;
       while (scan + 4 <= bytes.length && readUint32LE(bytes, scan) !== 0x04034b50 && readUint32LE(bytes, scan) !== 0x02014b50) {
@@ -110,18 +149,20 @@ export async function extractTextFromDocxBytes(bytes: Uint8Array): Promise<strin
     if (entryName === 'word/document.xml') {
       const slice = bytes.subarray(dataStart, dataEnd);
       if (method === 0) {
-        return extractTextFromWordXml(decoder.decode(slice));
+        return { hasWordDocument: true, text: extractTextFromWordXml(decoder.decode(slice)) };
       }
       if (method === 8) {
         const inflated = await inflateBytes(slice, 'deflate-raw');
-        if (!inflated) return '';
-        return extractTextFromWordXml(decoder.decode(inflated));
+        if (!inflated) return { hasWordDocument: true, text: '' };
+        return { hasWordDocument: true, text: extractTextFromWordXml(decoder.decode(inflated)) };
       }
-      return '';
+      return { hasWordDocument: true, text: '' };
     }
-    offset = dataEnd + ((flags & 0x08) !== 0 ? 16 : 0);
+    const nextOffset = dataEnd + ((flags & 0x08) !== 0 ? 16 : 0);
+    if (nextOffset <= offset) break;
+    offset = nextOffset;
   }
-  return '';
+  return { hasWordDocument: false, text: '' };
 }
 
 function unescapePdfString(s: string): string {
@@ -205,7 +246,26 @@ export async function processResumeUpload(
   }
 
   if (meta.format === 'DOCX') {
-    const text = (await extractTextFromDocxBytes(bytes)).trim();
+    if (!hasDocxZipHeader(bytes)) {
+      return {
+        fileName,
+        format: 'UNKNOWN',
+        state: 'INVALID_FORMAT',
+        extractedText: '',
+        errorDetail: 'Assinatura binaria invalida: o arquivo nao possui cabecalho DOCX/ZIP valido.',
+      };
+    }
+    const docxResult = await extractTextFromDocxBytes(bytes);
+    if (!docxResult.hasWordDocument) {
+      return {
+        fileName,
+        format: 'UNKNOWN',
+        state: 'INVALID_FORMAT',
+        extractedText: '',
+        errorDetail: 'Arquivo ZIP nao contem estrutura de documento Word (word/document.xml).',
+      };
+    }
+    const text = docxResult.text.trim();
     if (!text) {
       return {
         fileName,
@@ -216,6 +276,16 @@ export async function processResumeUpload(
       };
     }
     return { fileName, format: 'DOCX', state: 'NEEDS_REVIEW', extractedText: text, errorDetail: '' };
+  }
+
+  if (!hasPdfMagicHeader(bytes)) {
+    return {
+      fileName,
+      format: 'UNKNOWN',
+      state: 'INVALID_FORMAT',
+      extractedText: '',
+      errorDetail: 'Assinatura binaria invalida: o arquivo nao e um PDF valido (%PDF-).',
+    };
   }
 
   const pdfText = (await extractTextFromPdfBytes(bytes)).trim();

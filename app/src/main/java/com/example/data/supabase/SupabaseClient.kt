@@ -1,9 +1,6 @@
 package com.example.data.supabase
 
 import android.content.Context
-import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.longPreferencesKey
-import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.BuildConfig
 import com.example.model.AppNotificationItem
@@ -25,8 +22,6 @@ import com.example.model.SavedSearchItem
 import com.example.model.SearchFilters
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -37,7 +32,7 @@ import java.net.URL
 import java.net.URLEncoder
 import java.time.Instant
 
-private val Context.authDataStore by preferencesDataStore(name = "careerhub_auth_prefs")
+internal val Context.authDataStore by preferencesDataStore(name = "careerhub_auth_prefs")
 
 data class SupabaseSession(
     val accessToken: String,
@@ -71,17 +66,11 @@ data class RemoteUserSnapshot(
 class SupabaseClient(
     private val context: Context,
     private val supabaseUrl: String = BuildConfig.SUPABASE_URL,
-    private val supabaseAnonKey: String = BuildConfig.SUPABASE_ANON_KEY
+    private val supabaseAnonKey: String = BuildConfig.SUPABASE_ANON_KEY,
+    keyProvider: SessionKeyProvider = AndroidKeyStoreProvider()
 ) {
     private val json = Json { ignoreUnknownKeys = true }
-
-    private object Keys {
-        val ACCESS_TOKEN = stringPreferencesKey("sb_access_token")
-        val REFRESH_TOKEN = stringPreferencesKey("sb_refresh_token")
-        val USER_ID = stringPreferencesKey("sb_user_id")
-        val EMAIL = stringPreferencesKey("sb_email")
-        val EXPIRES_AT = longPreferencesKey("sb_expires_at")
-    }
+    private val sessionStore = EncryptedSessionStore(context.authDataStore, keyProvider)
 
     private val baseUrl: String get() = supabaseUrl.trim().trimEnd('/')
     private val anonKey: String get() = supabaseAnonKey.trim()
@@ -89,20 +78,15 @@ class SupabaseClient(
     val isConfigured: Boolean
         get() = (baseUrl.startsWith("https://") || baseUrl.startsWith("http://")) && anonKey.isNotBlank()
 
-    val sessionFlow: Flow<SupabaseSession?> = context.authDataStore.data.map { prefs ->
-        val token = prefs[Keys.ACCESS_TOKEN].orEmpty()
-        val uid = prefs[Keys.USER_ID].orEmpty()
-        if (token.isBlank() || uid.isBlank()) null
-        else SupabaseSession(
-            accessToken = token,
-            refreshToken = prefs[Keys.REFRESH_TOKEN].orEmpty(),
-            userId = uid,
-            email = prefs[Keys.EMAIL].orEmpty(),
-            expiresAtEpochSec = prefs[Keys.EXPIRES_AT] ?: 0L
-        )
-    }
+    val sessionFlow: Flow<SupabaseSession?> = sessionStore.sessionFlow
 
-    suspend fun currentSession(): SupabaseSession? = sessionFlow.first()
+    suspend fun currentSession(): SupabaseSession? = sessionStore.readSession()
+
+    suspend fun currentAccessToken(): String? = ensureFreshSession().getOrNull()?.accessToken
+
+    suspend fun migrateLegacySessionIfNeeded(): Result<Boolean> = runCatching {
+        sessionStore.migrateLegacyPlaintextIfPresent()
+    }
 
     suspend fun signIn(email: String, password: String): Result<SupabaseSession> = withContext(Dispatchers.IO) {
         if (!isConfigured) return@withContext Result.failure(IllegalStateException("Supabase nao configurado (SUPABASE_URL / SUPABASE_ANON_KEY)."))
@@ -693,17 +677,11 @@ class SupabaseClient(
     }
 
     private suspend fun persistSession(session: SupabaseSession) {
-        context.authDataStore.edit { prefs ->
-            prefs[Keys.ACCESS_TOKEN] = session.accessToken
-            prefs[Keys.REFRESH_TOKEN] = session.refreshToken
-            prefs[Keys.USER_ID] = session.userId
-            prefs[Keys.EMAIL] = session.email
-            prefs[Keys.EXPIRES_AT] = session.expiresAtEpochSec
-        }
+        sessionStore.saveSession(session)
     }
 
     private suspend fun clearSession() {
-        context.authDataStore.edit { it.clear() }
+        sessionStore.clear()
     }
 
     private fun parseAuthSession(obj: JSONObject, fallbackEmail: String): SupabaseSession {

@@ -110,7 +110,8 @@ interface AiRepository {
  * nunca respostas ficticias simulando IA real.
  */
 class WorkersAiRepository(
-    private val endpointBaseUrl: String = BuildConfig.AI_ENDPOINT_URL
+    private val endpointBaseUrl: String = BuildConfig.AI_ENDPOINT_URL,
+    private val accessTokenProvider: suspend () -> String? = { null }
 ) : AiRepository {
 
     private val cleanBaseUrl: String
@@ -325,6 +326,12 @@ class WorkersAiRepository(
                 AiServiceException("Endpoint do Cloudflare Workers AI nao configurado (AI_ENDPOINT_URL).")
             )
         }
+        val accessToken = accessTokenProvider()?.trim().orEmpty()
+        if (accessToken.isBlank()) {
+            return@withContext Result.failure(
+                AiServiceException("Entre na sua conta Supabase para usar o Assistente IA autenticado.")
+            )
+        }
         try {
             val payload = JSONObject().apply(buildBody).toString()
             val conn = (URL("$cleanBaseUrl$path").openConnection() as HttpURLConnection).apply {
@@ -334,6 +341,7 @@ class WorkersAiRepository(
                 readTimeout = 25_000
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Accept", "application/json")
+                setRequestProperty("Authorization", "Bearer $accessToken")
             }
             try {
                 conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }

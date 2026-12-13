@@ -200,4 +200,93 @@ class JobFreshnessValidatorTest {
         assertFalse(job.officialOpenConfirmed)
         assertEquals(JobFreshnessStatus.UNCONFIRMED, job.freshnessStatus)
     }
+
+    @Test
+    fun `expired job returns CLOSED even when official ATS and recently verified`() {
+        val result = JobFreshnessValidator.evaluateFreshness(
+            FreshnessCheckInput(
+                sourceKind = JobSourceKind.OFFICIAL_ATS,
+                officialOpenConfirmed = true,
+                isExplicitlyClosed = false,
+                verifiedAtMillis = nowMillis - oneDayMs,
+                publishedAtMillis = nowMillis - 5 * oneDayMs,
+                expiresAtMillis = nowMillis - 60_000L,
+                applyUrl = "https://boards.greenhouse.io/acme/jobs/123",
+                sourceUrl = "https://boards.greenhouse.io/acme/jobs/123"
+            ),
+            nowMillis = nowMillis
+        )
+        assertEquals(JobFreshnessStatus.CLOSED, result)
+    }
+
+    @Test
+    fun `greenhouse and lever official ATS parsers validate source, URL, verification date, and expiration`() {
+        val service = LiveJobsService()
+        val futureExpiry = Instant.ofEpochMilli(nowMillis + 14 * oneDayMs).toString()
+        val pastExpiry = Instant.ofEpochMilli(nowMillis - oneDayMs).toString()
+
+        val greenhouseJson = """
+            {
+              "jobs": [
+                {
+                  "id": 4411,
+                  "title": "Senior Kotlin Engineer",
+                  "absolute_url": "https://boards.greenhouse.io/acme/jobs/4411",
+                  "updated_at": "2026-12-09T12:00:00Z",
+                  "expires_at": "$futureExpiry",
+                  "location": { "name": "Remote - Brazil / LATAM" },
+                  "content": "<p>Build reliable backend services with Kotlin and PostgreSQL.</p>"
+                },
+                {
+                  "id": 4412,
+                  "title": "Expired Role",
+                  "absolute_url": "https://boards.greenhouse.io/acme/jobs/4412",
+                  "updated_at": "2026-12-01T12:00:00Z",
+                  "expires_at": "$pastExpiry",
+                  "location": { "name": "Remote" }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val ghJobs = service.parseGreenhouseBoardJson(
+            raw = greenhouseJson,
+            sourceName = "Acme Corp",
+            sourceUrl = "https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true",
+            nowMillis = nowMillis,
+            companyLookup = emptyMap()
+        )
+        assertEquals(2, ghJobs.size)
+        assertEquals(JobFreshnessStatus.ACTIVE_CONFIRMED, ghJobs[0].freshnessStatus)
+        assertEquals(nowMillis, ghJobs[0].verifiedAtMillis)
+        assertEquals("https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true", ghJobs[0].sourceUrl)
+        assertEquals(JobFreshnessStatus.CLOSED, ghJobs[1].freshnessStatus)
+
+        val leverJson = """
+            [
+              {
+                "id": "lev-101",
+                "text": "Android Staff Engineer",
+                "hostedUrl": "https://jobs.lever.co/globex/lev-101",
+                "applyUrl": "https://jobs.lever.co/globex/lev-101/apply",
+                "createdAt": ${nowMillis - 2 * oneDayMs},
+                "workplaceType": "remote",
+                "categories": { "location": "LATAM", "commitment": "full-time" },
+                "descriptionPlain": "Lead Android architecture with Jetpack Compose."
+              }
+            ]
+        """.trimIndent()
+
+        val leverJobs = service.parseLeverPostingsJson(
+            raw = leverJson,
+            sourceName = "Globex",
+            sourceUrl = "https://api.lever.co/v0/postings/globex?mode=json",
+            nowMillis = nowMillis,
+            companyLookup = emptyMap()
+        )
+        assertEquals(1, leverJobs.size)
+        assertEquals(JobFreshnessStatus.ACTIVE_CONFIRMED, leverJobs[0].freshnessStatus)
+        assertEquals("Globex", leverJobs[0].company)
+        assertTrue(leverJobs[0].sourceName.contains("Lever ATS oficial"))
+    }
 }

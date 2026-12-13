@@ -6,13 +6,23 @@ compatibility_date = "2025-12-01"
 # Modelo de texto multilingue (pt-BR e en) — validar disponibilidade na conta Cloudflare antes de deploy.
 # Nunca usar modelo de geracao de imagem para tarefas de texto.
 WORKERS_AI_MODEL = "@cf/meta/llama-3.1-8b-instruct"
+# Lista exata de origens Web autorizadas (separadas por virgula; nunca usar * em producao).
 ALLOWED_ORIGINS = "http://localhost:5173,https://ais-dev-vhqsjvugz2nx7deneagwqa-262245280452.us-west2.run.app"
 
 [ai]
 binding = "AI"
 
-# Segredos obrigatorios configurados exclusivamente via `wrangler secret put`:
-# - CLOUDFLARE_API_TOKEN (quando usando chamada REST ao inves de binding local)
-# - CLOUDFLARE_ACCOUNT_ID
-# - SUPABASE_URL (opcional para validacao de sessao)
-# - SUPABASE_ANON_KEY (opcional para validacao de sessao)
+# Limitador distribuido na borda Cloudflare (por usuario autenticado derivado do JWT Supabase).
+# Requer plano/conta com Workers Rate Limiting habilitado no deploy (`wrangler deploy`).
+[[unsafe.bindings]]
+name = "RATE_LIMITER"
+type = "ratelimit"
+namespace_id = "1001"
+simple = { limit = 30, period = 60 }
+
+# Segredos/variaveis obrigatorios configurados exclusivamente via `wrangler secret put`:
+# - SUPABASE_URL (obrigatorio para validacao server-side do JWT via /auth/v1/user)
+# - SUPABASE_ANON_KEY (obrigatorio para validar token no Auth do Supabase)
+# - CLOUDFLARE_API_TOKEN (quando usando chamada REST ao inves do binding [ai])
+# - CLOUDFLARE_ACCOUNT_ID (quando usando chamada REST ao inves do binding [ai])
+# Nunca configure SUPABASE_SERVICE_ROLE_KEY nem segredos neste arquivo ou no bundle cliente.

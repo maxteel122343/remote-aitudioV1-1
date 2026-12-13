@@ -78,6 +78,7 @@ data class Job(
     val additionalSources: List<String> = emptyList(),
     val publishedAtMillis: Long? = null,
     val verifiedAtMillis: Long? = null,
+    val expiresAtMillis: Long? = null,
     val officialOpenConfirmed: Boolean = false,
     val freshnessStatus: JobFreshnessStatus = JobFreshnessStatus.UNCONFIRMED,
     val dedupKey: String = ""

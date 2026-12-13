@@ -115,6 +115,7 @@ class CareerHubViewModel(
         loadCatalogs()
         refreshLiveJobs()
         viewModelScope.launch {
+            repository.migrateLegacySessionIfNeeded()
             repository.authSessionFlow.collect { session ->
                 if (session != null && !_pendingSyncConflict.value) {
                     repository.syncFromCloud()

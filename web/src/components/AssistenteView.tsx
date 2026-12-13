@@ -272,7 +272,7 @@ export function AssistenteView({
     setUploadError(null);
     setUploadBusy(true);
     try {
-      const extracted = await extractResumeFile(file);
+      const extracted = await extractResumeFile(file, { consentGranted: profile.aiConsentGranted });
       if (extracted.state === 'INVALID_FORMAT' || extracted.state === 'NO_EXTRACTABLE_TEXT') {
         setUploadError(extracted.errorDetail);
         return;

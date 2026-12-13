@@ -119,7 +119,9 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private val aiRepository by lazy { WorkersAiRepository() }
+    private val aiRepository by lazy {
+        WorkersAiRepository(accessTokenProvider = { supabaseClient.currentAccessToken() })
+    }
     private val resumeFileManager by lazy { ResumeFileManager(applicationContext) }
 
     private val careerViewModel: CareerHubViewModel by viewModels {

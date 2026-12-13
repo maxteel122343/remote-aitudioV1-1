@@ -8,6 +8,7 @@ export interface FreshnessCheckInput {
   isExplicitlyClosed: boolean;
   verifiedAtMillis: number | null;
   publishedAtMillis: number | null;
+  expiresAtMillis?: number | null;
   applyUrl: string;
   sourceUrl: string;
 }
@@ -34,6 +35,12 @@ export function evaluateFreshness(
   nowMillis: number = Date.now(),
 ): JobFreshnessStatus {
   if (input.isExplicitlyClosed) return 'CLOSED';
+  if (input.expiresAtMillis != null) {
+    if (input.expiresAtMillis <= nowMillis) return 'CLOSED';
+    if (input.publishedAtMillis != null && input.expiresAtMillis < input.publishedAtMillis) {
+      return 'CLOSED';
+    }
+  }
   if (!isValidHttpUrl(input.applyUrl) || !isValidHttpUrl(input.sourceUrl)) return 'UNCONFIRMED';
   if (input.sourceKind !== 'OFFICIAL_ATS' || !input.officialOpenConfirmed) return 'UNCONFIRMED';
   if (input.verifiedAtMillis == null || input.verifiedAtMillis <= 0) return 'UNCONFIRMED';
@@ -286,6 +293,170 @@ export function parseHimalayasJobs(
   return out;
 }
 
+export function parseGreenhouseBoardJobs(
+  payload: { jobs?: Array<Record<string, unknown>> },
+  sourceName: string,
+  sourceUrl: string,
+  nowMillis: number,
+  companyLookup: Map<string, CompanyProfile>,
+  defaultCompanyName = sourceName,
+): Job[] {
+  const arr = Array.isArray(payload.jobs) ? payload.jobs : [];
+  const companyName = defaultCompanyName.replace(/\(ATS oficial\)/i, '').trim() || 'Empresa (Greenhouse)';
+  const out: Job[] = [];
+
+  for (let i = 0; i < arr.length; i++) {
+    const obj = arr[i];
+    const title = String(obj.title ?? '').trim();
+    const applyUrl = String(obj.absolute_url ?? '').trim();
+    if (!title || !isValidHttpUrl(applyUrl) || !isValidHttpUrl(sourceUrl)) continue;
+
+    const updatedAtMillis =
+      parseIsoMillis(obj.updated_at ? String(obj.updated_at) : null) ??
+      parseIsoMillis(obj.first_published ? String(obj.first_published) : null);
+    const expiresAtMillis = parseIsoMillis(obj.expires_at ? String(obj.expires_at) : null);
+    const isClosed = Boolean(obj.is_closed);
+
+    const freshnessStatus = evaluateFreshness(
+      {
+        sourceKind: 'OFFICIAL_ATS',
+        officialOpenConfirmed: !isClosed,
+        isExplicitlyClosed: isClosed,
+        verifiedAtMillis: nowMillis,
+        publishedAtMillis: updatedAtMillis,
+        expiresAtMillis,
+        applyUrl,
+        sourceUrl,
+      },
+      nowMillis,
+    );
+
+    const locObj = obj.location as Record<string, unknown> | undefined;
+    const locName = String(locObj?.name ?? '').trim();
+    const rawDesc = stripHtml(String(obj.content ?? ''));
+
+    out.push({
+      id: `gh_${String(obj.id ?? i)}`,
+      title,
+      company: companyName,
+      companySlug: companyLookup.get(companyName.toLowerCase())?.slug ?? null,
+      descriptionSummary:
+        (rawDesc.length > 520 ? `${rawDesc.slice(0, 520)}...` : rawDesc) ||
+        'Descricao disponivel na pagina oficial da vaga.',
+      requirements: extractRequirements(rawDesc),
+      workMode: locName.toLowerCase().includes('remote') || locName.toLowerCase().includes('remoto') ? '100% Remoto' : 'Nao informado',
+      contractType: 'Nao informado',
+      seniority: inferSeniority(title),
+      eligibleRegions: locName ? locName.split(/[,/;]/).map((s) => s.trim()).filter(Boolean) : [],
+      eligibilityDisplay: locName || 'Nao informado',
+      languageRequirement: inferLanguage(rawDesc, locName),
+      timezoneRequirement: inferTimezone(rawDesc, locName),
+      skills: inferTechSkills(`${title} ${rawDesc}`),
+      salaryDisplay: 'Nao informado',
+      salarySource: 'Nao informado',
+      applyUrl,
+      sourceName: `${sourceName} (Greenhouse ATS oficial)`,
+      sourceUrl,
+      additionalSources: [],
+      publishedAtMillis: updatedAtMillis,
+      verifiedAtMillis: nowMillis,
+      expiresAtMillis,
+      officialOpenConfirmed: !isClosed,
+      freshnessStatus,
+      dedupKey: buildDedupKey(applyUrl, companyName, title),
+    });
+  }
+  return out;
+}
+
+export function parseLeverPostingsJobs(
+  payload: Array<Record<string, unknown>>,
+  sourceName: string,
+  sourceUrl: string,
+  nowMillis: number,
+  companyLookup: Map<string, CompanyProfile>,
+  defaultCompanyName = sourceName,
+): Job[] {
+  const arr = Array.isArray(payload) ? payload : [];
+  const companyName = defaultCompanyName.replace(/\(ATS oficial\)/i, '').trim() || 'Empresa (Lever)';
+  const out: Job[] = [];
+
+  for (let i = 0; i < arr.length; i++) {
+    const obj = arr[i];
+    const title = String(obj.text ?? '').trim();
+    const applyUrl = String(obj.applyUrl ?? '').trim() || String(obj.hostedUrl ?? '').trim();
+    const officialPostingUrl = String(obj.hostedUrl ?? '').trim() || sourceUrl;
+    if (!title || !isValidHttpUrl(applyUrl) || !isValidHttpUrl(officialPostingUrl)) continue;
+
+    const createdAtRaw = Number(obj.createdAt ?? 0);
+    const createdAtMillis = Number.isFinite(createdAtRaw) && createdAtRaw > 0 ? createdAtRaw : null;
+    const expiresAtNum = Number(obj.expiresAt ?? 0);
+    const expiresAtMillis =
+      Number.isFinite(expiresAtNum) && expiresAtNum > 0
+        ? expiresAtNum
+        : parseIsoMillis(obj.expires_at ? String(obj.expires_at) : null);
+    const stateStr = String(obj.state ?? '').trim().toLowerCase();
+    const isClosed = stateStr === 'closed' || stateStr === 'archived';
+
+    const freshnessStatus = evaluateFreshness(
+      {
+        sourceKind: 'OFFICIAL_ATS',
+        officialOpenConfirmed: !isClosed,
+        isExplicitlyClosed: isClosed,
+        verifiedAtMillis: nowMillis,
+        publishedAtMillis: createdAtMillis,
+        expiresAtMillis,
+        applyUrl,
+        sourceUrl: officialPostingUrl,
+      },
+      nowMillis,
+    );
+
+    const categories = obj.categories as Record<string, unknown> | undefined;
+    const locName = String(categories?.location ?? '').trim();
+    const commitment = String(categories?.commitment ?? '').trim();
+    const workplaceType = String(obj.workplaceType ?? '').trim().toLowerCase();
+    const rawDesc = String(obj.descriptionPlain ?? '').trim() || stripHtml(String(obj.description ?? ''));
+
+    out.push({
+      id: `lever_${String(obj.id ?? i)}`,
+      title,
+      company: companyName,
+      companySlug: companyLookup.get(companyName.toLowerCase())?.slug ?? null,
+      descriptionSummary:
+        (rawDesc.length > 520 ? `${rawDesc.slice(0, 520)}...` : rawDesc) ||
+        'Descricao disponivel na pagina oficial da vaga.',
+      requirements: extractRequirements(rawDesc),
+      workMode:
+        workplaceType === 'remote' || locName.toLowerCase().includes('remote')
+          ? '100% Remoto'
+          : workplaceType === 'hybrid'
+            ? 'Hibrido'
+            : 'Nao informado',
+      contractType: mapContractType(commitment),
+      seniority: inferSeniority(title),
+      eligibleRegions: locName ? locName.split(/[,/;]/).map((s) => s.trim()).filter(Boolean) : [],
+      eligibilityDisplay: locName || 'Nao informado',
+      languageRequirement: inferLanguage(rawDesc, locName),
+      timezoneRequirement: inferTimezone(rawDesc, locName),
+      skills: inferTechSkills(`${title} ${rawDesc}`),
+      salaryDisplay: 'Nao informado',
+      salarySource: 'Nao informado',
+      applyUrl,
+      sourceName: `${sourceName} (Lever ATS oficial)`,
+      sourceUrl: officialPostingUrl,
+      additionalSources: [],
+      publishedAtMillis: createdAtMillis,
+      verifiedAtMillis: nowMillis,
+      expiresAtMillis,
+      officialOpenConfirmed: !isClosed,
+      freshnessStatus,
+      dedupKey: buildDedupKey(applyUrl, companyName, title),
+    });
+  }
+  return out;
+}
+
 export function parseSupabaseCatalogJobs(
   rows: Array<Record<string, unknown>>,
   nowMillis: number,
@@ -303,6 +474,7 @@ export function parseSupabaseCatalogJobs(
     const isExplicitlyClosed = Boolean(row.is_explicitly_closed);
     const verifiedAtMillis = parseIsoMillis(row.verified_at ? String(row.verified_at) : null);
     const publishedAtMillis = parseIsoMillis(row.published_at ? String(row.published_at) : null);
+    const expiresAtMillis = parseIsoMillis(row.expires_at ? String(row.expires_at) : null);
 
     const freshnessStatus = evaluateFreshness(
       {
@@ -311,6 +483,7 @@ export function parseSupabaseCatalogJobs(
         isExplicitlyClosed,
         verifiedAtMillis,
         publishedAtMillis,
+        expiresAtMillis,
         applyUrl,
         sourceUrl,
       },
@@ -340,6 +513,7 @@ export function parseSupabaseCatalogJobs(
       additionalSources: Array.isArray(row.additional_sources) ? row.additional_sources.map(String) : [],
       publishedAtMillis,
       verifiedAtMillis,
+      expiresAtMillis,
       officialOpenConfirmed,
       freshnessStatus,
       dedupKey: String(row.dedup_key ?? '') || buildDedupKey(applyUrl, company, title),

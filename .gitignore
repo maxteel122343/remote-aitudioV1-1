@@ -25,5 +25,8 @@ worker/node_modules/
 .DS_Store
 Thumbs.db
 local.properties
+release-signing.properties
+*.jks
+*.keystore
 *.apk
 *.aab

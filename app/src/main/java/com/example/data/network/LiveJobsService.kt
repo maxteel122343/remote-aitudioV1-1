@@ -17,11 +17,24 @@ import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
 
+data class RegisteredOfficialSource(
+    val id: String,
+    val name: String,
+    val url: String,
+    val sourceType: String,
+    val allowedCollectionMethod: String,
+    val officialConfirmationCapable: Boolean
+)
+
+class HttpStatusException(val statusCode: Int, message: String) : IllegalStateException(message)
+
 class LiveJobsService {
 
     companion object {
         private const val REMOTIVE_URL = "https://remotive.com/api/remote-jobs?limit=60"
         private const val HIMALAYAS_URL = "https://himalayas.app/jobs/api?limit=40"
+        private const val GREENHOUSE_API_HOST = "boards-api.greenhouse.io"
+        private const val LEVER_API_HOST = "api.lever.co"
     }
 
     suspend fun fetchLiveJobs(companies: List<CompanyProfile>): Result<List<Job>> = withContext(Dispatchers.IO) {
@@ -29,19 +42,45 @@ class LiveJobsService {
             val nowMillis = System.currentTimeMillis()
             val companyLookup = companies.associateBy { it.name.trim().lowercase() }
 
-            val (supabaseCatalogJobs, remotiveJobs, himalayasJobs) = coroutineScope {
+            val (supabaseCatalogJobs, officialAtsOutcome, remotiveJobs, himalayasJobs) = coroutineScope {
                 val s = async { runCatching { fetchSupabaseCatalogJobs(nowMillis, companyLookup) } }
+                val a = async { runCatching { fetchRegisteredOfficialAtsJobs(nowMillis, companyLookup) } }
                 val r = async { runCatching { fetchRemotive(nowMillis, companyLookup) } }
                 val h = async { runCatching { fetchHimalayas(nowMillis, companyLookup) } }
-                Triple(s.await(), r.await(), h.await())
+                Quadruple(s.await(), a.await(), r.await(), h.await())
             }
 
-            if (remotiveJobs.isFailure && himalayasJobs.isFailure && supabaseCatalogJobs.getOrDefault(emptyList()).isEmpty()) {
+            val catalog = supabaseCatalogJobs.getOrDefault(emptyList())
+            val (officialJobs, deactivatedSourceUrls) = officialAtsOutcome.getOrDefault(emptyList<Job>() to emptySet())
+
+            if (
+                remotiveJobs.isFailure &&
+                himalayasJobs.isFailure &&
+                catalog.isEmpty() &&
+                officialJobs.isEmpty()
+            ) {
                 val err = remotiveJobs.exceptionOrNull() ?: himalayasJobs.exceptionOrNull()
                 return@withContext Result.failure(err ?: IllegalStateException("Falha ao consultar fontes de vagas."))
             }
 
-            val combined = supabaseCatalogJobs.getOrDefault(emptyList()) +
+            // Se alguma fonte oficial registrada respondeu 404/410, desativa vagas associadas do catalogo
+            val reconciledCatalog = catalog.map { job ->
+                val matchDeactivated = deactivatedSourceUrls.any { deadUrl ->
+                    job.sourceUrl.equals(deadUrl, ignoreCase = true) ||
+                        job.sourceUrl.startsWith(deadUrl.substringBefore("?"), ignoreCase = true)
+                }
+                if (matchDeactivated) {
+                    job.copy(
+                        officialOpenConfirmed = false,
+                        freshnessStatus = JobFreshnessStatus.CLOSED
+                    )
+                } else {
+                    job
+                }
+            }
+
+            val combined = officialJobs +
+                reconciledCatalog +
                 remotiveJobs.getOrDefault(emptyList()) +
                 himalayasJobs.getOrDefault(emptyList())
             val deduped = deduplicateJobs(combined)
@@ -50,6 +89,8 @@ class LiveJobsService {
             Result.failure(e)
         }
     }
+
+    private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     private fun fetchUrl(urlString: String, headers: Map<String, String> = emptyMap()): String {
         val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
@@ -63,7 +104,7 @@ class LiveJobsService {
         try {
             val code = conn.responseCode
             if (code !in 200..299) {
-                throw IllegalStateException("HTTP $code ao consultar fonte publica.")
+                throw HttpStatusException(code, "HTTP $code ao consultar fonte publica.")
             }
             return conn.inputStream.bufferedReader().use { it.readText() }
         } finally {
@@ -71,15 +112,249 @@ class LiveJobsService {
         }
     }
 
-    private fun fetchSupabaseCatalogJobs(nowMillis: Long, companyLookup: Map<String, CompanyProfile>): List<Job> {
+    private fun fetchRegisteredOfficialSources(): List<RegisteredOfficialSource> {
         val baseUrl = BuildConfig.SUPABASE_URL.trim().trimEnd('/')
         val anonKey = BuildConfig.SUPABASE_ANON_KEY.trim()
         if (baseUrl.isBlank() || anonKey.isBlank()) return emptyList()
 
         val raw = fetchUrl(
-            "$baseUrl/rest/v1/jobs?select=*&order=verified_at.desc.nullslast&limit=100",
+            "$baseUrl/rest/v1/sources?select=*&source_type=in.(official_ats,company_careers)&status=eq.active&official_confirmation_capable=eq.true",
             headers = mapOf("apikey" to anonKey, "Authorization" to "Bearer $anonKey")
         )
+        val arr = JSONArray(raw)
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val url = obj.optString("url").trim()
+                val method = obj.optString("allowed_collection_method", "api").trim().lowercase()
+                if (!JobFreshnessValidator.isValidHttpUrl(url)) continue
+                if (method != "api" && method != "feed") continue
+                add(
+                    RegisteredOfficialSource(
+                        id = obj.optString("id"),
+                        name = obj.optString("name").ifBlank { "ATS Oficial" },
+                        url = url,
+                        sourceType = obj.optString("source_type"),
+                        allowedCollectionMethod = method,
+                        officialConfirmationCapable = obj.optBoolean("official_confirmation_capable", false)
+                    )
+                )
+            }
+        }
+    }
+
+    private fun fetchRegisteredOfficialAtsJobs(
+        nowMillis: Long,
+        companyLookup: Map<String, CompanyProfile>
+    ): Pair<List<Job>, Set<String>> {
+        val sources = runCatching { fetchRegisteredOfficialSources() }.getOrDefault(emptyList())
+        if (sources.isEmpty()) return emptyList<Job>() to emptySet()
+
+        val collected = mutableListOf<Job>()
+        val deactivatedUrls = mutableSetOf<String>()
+        for (source in sources) {
+            val lowerUrl = source.url.lowercase()
+            val isGreenhouse = GREENHOUSE_API_HOST in lowerUrl && "/jobs" in lowerUrl
+            val isLever = LEVER_API_HOST in lowerUrl && "/v0/postings/" in lowerUrl
+            if (!isGreenhouse && !isLever) continue
+
+            try {
+                val raw = fetchUrl(source.url)
+                if (isGreenhouse) {
+                    collected += parseGreenhouseBoardJson(
+                        raw = raw,
+                        sourceName = source.name,
+                        sourceUrl = source.url,
+                        nowMillis = nowMillis,
+                        companyLookup = companyLookup
+                    )
+                } else {
+                    collected += parseLeverPostingsJson(
+                        raw = raw,
+                        sourceName = source.name,
+                        sourceUrl = source.url,
+                        nowMillis = nowMillis,
+                        companyLookup = companyLookup
+                    )
+                }
+            } catch (err: HttpStatusException) {
+                if (err.statusCode == 404 || err.statusCode == 410) {
+                    deactivatedUrls += source.url
+                }
+            } catch (_: Exception) {
+                // Falha transitoria de rede nao fabrica vagas nem apaga dados validos em cache
+            }
+        }
+        return collected to deactivatedUrls
+    }
+
+    internal fun parseGreenhouseBoardJson(
+        raw: String,
+        sourceName: String,
+        sourceUrl: String,
+        nowMillis: Long,
+        companyLookup: Map<String, CompanyProfile>,
+        defaultCompanyName: String = sourceName
+    ): List<Job> {
+        val root = JSONObject(raw)
+        val arr = root.optJSONArray("jobs") ?: return emptyList()
+        val companyName = defaultCompanyName.removeSuffix("(ATS oficial)").trim().ifBlank { "Empresa (Greenhouse)" }
+        val list = mutableListOf<Job>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val title = obj.optString("title").trim()
+            val applyUrl = obj.optString("absolute_url").trim()
+            if (title.isBlank() || !JobFreshnessValidator.isValidHttpUrl(applyUrl) || !JobFreshnessValidator.isValidHttpUrl(sourceUrl)) {
+                continue
+            }
+
+            val updatedAt = parseIsoDateMillis(obj.optString("updated_at"))
+                ?: parseIsoDateMillis(obj.optString("first_published"))
+            val expiresAt = parseIsoDateMillis(obj.optString("expires_at"))
+            val isClosed = obj.optBoolean("is_closed", false)
+            val freshness = JobFreshnessValidator.evaluateFreshness(
+                FreshnessCheckInput(
+                    sourceKind = JobSourceKind.OFFICIAL_ATS,
+                    officialOpenConfirmed = true,
+                    isExplicitlyClosed = isClosed,
+                    verifiedAtMillis = nowMillis,
+                    publishedAtMillis = updatedAt,
+                    expiresAtMillis = expiresAt,
+                    applyUrl = applyUrl,
+                    sourceUrl = sourceUrl
+                ),
+                nowMillis = nowMillis
+            )
+
+            val locName = obj.optJSONObject("location")?.optString("name")?.trim().orEmpty()
+            val rawDesc = stripHtml(obj.optString("content"))
+            val summary = rawDesc.take(520).let { if (rawDesc.length > 520) "$it..." else it }
+            val eligibleList = parseEligibleRegions(locName)
+            val companySlug = companyLookup[companyName.lowercase()]?.slug
+
+            list.add(
+                Job(
+                    id = "gh_${obj.optLong("id", i.toLong())}",
+                    title = title,
+                    company = companyName,
+                    companySlug = companySlug,
+                    descriptionSummary = summary.ifBlank { "Descricao disponivel na pagina oficial da vaga." },
+                    requirements = extractRequirements(rawDesc),
+                    workMode = if ("remote" in locName.lowercase() || "remoto" in locName.lowercase()) "100% Remoto" else "Nao informado",
+                    contractType = "Nao informado",
+                    seniority = inferSeniority(title),
+                    eligibleRegions = eligibleList,
+                    eligibilityDisplay = locName.ifBlank { "Nao informado" },
+                    languageRequirement = inferLanguage(rawDesc, locName),
+                    timezoneRequirement = inferTimezone(rawDesc, locName),
+                    skills = inferTechSkills("$title $rawDesc"),
+                    salaryDisplay = "Nao informado",
+                    salarySource = "Nao informado",
+                    applyUrl = applyUrl,
+                    sourceName = "$sourceName (Greenhouse ATS oficial)",
+                    sourceUrl = sourceUrl,
+                    publishedAtMillis = updatedAt,
+                    verifiedAtMillis = nowMillis,
+                    expiresAtMillis = expiresAt,
+                    officialOpenConfirmed = !isClosed,
+                    freshnessStatus = freshness,
+                    dedupKey = buildDedupKey(applyUrl, companyName, title)
+                )
+            )
+        }
+        return list
+    }
+
+    internal fun parseLeverPostingsJson(
+        raw: String,
+        sourceName: String,
+        sourceUrl: String,
+        nowMillis: Long,
+        companyLookup: Map<String, CompanyProfile>,
+        defaultCompanyName: String = sourceName
+    ): List<Job> {
+        val arr = JSONArray(raw)
+        val companyName = defaultCompanyName.removeSuffix("(ATS oficial)").trim().ifBlank { "Empresa (Lever)" }
+        val list = mutableListOf<Job>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val title = obj.optString("text").trim()
+            val applyUrl = obj.optString("applyUrl").trim().ifBlank { obj.optString("hostedUrl").trim() }
+            val officialPostingUrl = obj.optString("hostedUrl").trim().ifBlank { sourceUrl }
+            if (title.isBlank() || !JobFreshnessValidator.isValidHttpUrl(applyUrl) || !JobFreshnessValidator.isValidHttpUrl(officialPostingUrl)) {
+                continue
+            }
+
+            val createdAt = obj.optLong("createdAt", 0L).takeIf { it > 0L }
+            val expiresAt = obj.optLong("expiresAt", 0L).takeIf { it > 0L }
+                ?: parseIsoDateMillis(obj.optString("expires_at"))
+            val stateStr = obj.optString("state").trim().lowercase()
+            val isClosed = stateStr == "closed" || stateStr == "archived"
+
+            val freshness = JobFreshnessValidator.evaluateFreshness(
+                FreshnessCheckInput(
+                    sourceKind = JobSourceKind.OFFICIAL_ATS,
+                    officialOpenConfirmed = !isClosed,
+                    isExplicitlyClosed = isClosed,
+                    verifiedAtMillis = nowMillis,
+                    publishedAtMillis = createdAt,
+                    expiresAtMillis = expiresAt,
+                    applyUrl = applyUrl,
+                    sourceUrl = officialPostingUrl
+                ),
+                nowMillis = nowMillis
+            )
+
+            val categories = obj.optJSONObject("categories")
+            val locName = categories?.optString("location")?.trim().orEmpty()
+            val commitment = categories?.optString("commitment")?.trim().orEmpty()
+            val workplaceType = obj.optString("workplaceType").trim().lowercase()
+            val rawDesc = obj.optString("descriptionPlain").trim().ifBlank { stripHtml(obj.optString("description")) }
+            val summary = rawDesc.take(520).let { if (rawDesc.length > 520) "$it..." else it }
+            val companySlug = companyLookup[companyName.lowercase()]?.slug
+
+            list.add(
+                Job(
+                    id = "lever_${obj.optString("id").ifBlank { i.toString() }}",
+                    title = title,
+                    company = companyName,
+                    companySlug = companySlug,
+                    descriptionSummary = summary.ifBlank { "Descricao disponivel na pagina oficial da vaga." },
+                    requirements = extractRequirements(rawDesc),
+                    workMode = when {
+                        workplaceType == "remote" || "remote" in locName.lowercase() -> "100% Remoto"
+                        workplaceType == "hybrid" -> "Hibrido"
+                        else -> "Nao informado"
+                    },
+                    contractType = mapContractType(commitment),
+                    seniority = inferSeniority(title),
+                    eligibleRegions = parseEligibleRegions(locName),
+                    eligibilityDisplay = locName.ifBlank { "Nao informado" },
+                    languageRequirement = inferLanguage(rawDesc, locName),
+                    timezoneRequirement = inferTimezone(rawDesc, locName),
+                    skills = inferTechSkills("$title $rawDesc"),
+                    salaryDisplay = "Nao informado",
+                    salarySource = "Nao informado",
+                    applyUrl = applyUrl,
+                    sourceName = "$sourceName (Lever ATS oficial)",
+                    sourceUrl = officialPostingUrl,
+                    publishedAtMillis = createdAt,
+                    verifiedAtMillis = nowMillis,
+                    expiresAtMillis = expiresAt,
+                    officialOpenConfirmed = !isClosed,
+                    freshnessStatus = freshness,
+                    dedupKey = buildDedupKey(applyUrl, companyName, title)
+                )
+            )
+        }
+        return list
+    }
+
+    internal fun parseSupabaseCatalogJson(
+        raw: String,
+        nowMillis: Long,
+        companyLookup: Map<String, CompanyProfile>
+    ): List<Job> {
         val arr = JSONArray(raw)
         val list = mutableListOf<Job>()
         for (i in 0 until arr.length()) {
@@ -88,6 +363,7 @@ class LiveJobsService {
             val sourceUrl = obj.optString("source_url").trim()
             val verifiedAt = parseIsoDateMillis(obj.optString("verified_at"))
             val publishedAt = parseIsoDateMillis(obj.optString("published_at"))
+            val expiresAt = parseIsoDateMillis(obj.optString("expires_at"))
             val officialConfirmed = obj.optBoolean("official_open_confirmed", false)
             val explicitlyClosed = obj.optBoolean("is_explicitly_closed", false)
             val sourceKind = if (officialConfirmed) JobSourceKind.OFFICIAL_ATS else JobSourceKind.AGGREGATOR
@@ -99,6 +375,7 @@ class LiveJobsService {
                     isExplicitlyClosed = explicitlyClosed,
                     verifiedAtMillis = verifiedAt,
                     publishedAtMillis = publishedAt,
+                    expiresAtMillis = expiresAt,
                     applyUrl = applyUrl,
                     sourceUrl = sourceUrl
                 ),
@@ -134,6 +411,7 @@ class LiveJobsService {
                     additionalSources = jsonArrayToList(obj.optJSONArray("additional_sources")),
                     publishedAtMillis = publishedAt,
                     verifiedAtMillis = verifiedAt,
+                    expiresAtMillis = expiresAt,
                     officialOpenConfirmed = officialConfirmed,
                     freshnessStatus = freshness,
                     dedupKey = obj.optString("dedup_key").ifBlank { buildDedupKey(applyUrl, company, title) }
@@ -141,6 +419,18 @@ class LiveJobsService {
             )
         }
         return list
+    }
+
+    private fun fetchSupabaseCatalogJobs(nowMillis: Long, companyLookup: Map<String, CompanyProfile>): List<Job> {
+        val baseUrl = BuildConfig.SUPABASE_URL.trim().trimEnd('/')
+        val anonKey = BuildConfig.SUPABASE_ANON_KEY.trim()
+        if (baseUrl.isBlank() || anonKey.isBlank()) return emptyList()
+
+        val raw = fetchUrl(
+            "$baseUrl/rest/v1/jobs?select=*&order=verified_at.desc.nullslast&limit=100",
+            headers = mapOf("apikey" to anonKey, "Authorization" to "Bearer $anonKey")
+        )
+        return parseSupabaseCatalogJson(raw, nowMillis, companyLookup)
     }
 
     internal fun parseRemotiveJson(raw: String, nowMillis: Long, companyLookup: Map<String, CompanyProfile>): List<Job> {
@@ -375,7 +665,7 @@ class LiveJobsService {
     }
 
     private fun parseIsoDateMillis(raw: String): Long? {
-        if (raw.isBlank()) return null
+        if (raw.isBlank() || raw == "null") return null
         return runCatching { OffsetDateTime.parse(raw).toInstant().toEpochMilli() }.getOrNull()
             ?: runCatching { Instant.parse(raw).toEpochMilli() }.getOrNull()
             ?: runCatching { LocalDate.parse(raw.take(10)).atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli() }.getOrNull()

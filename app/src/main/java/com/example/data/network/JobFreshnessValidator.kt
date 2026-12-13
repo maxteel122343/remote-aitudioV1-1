@@ -17,12 +17,14 @@ data class FreshnessCheckInput(
     val isExplicitlyClosed: Boolean = false,
     val verifiedAtMillis: Long? = null,
     val publishedAtMillis: Long? = null,
+    val expiresAtMillis: Long? = null,
     val applyUrl: String,
     val sourceUrl: String
 )
 
 object JobFreshnessValidator {
     val SEVEN_DAYS_MS: Long = TimeUnit.DAYS.toMillis(7)
+    val CLOCK_SKEW_MS: Long = TimeUnit.HOURS.toMillis(1)
 
     fun isValidHttpUrl(raw: String?): Boolean {
         val trimmed = raw?.trim().orEmpty()
@@ -31,7 +33,8 @@ object JobFreshnessValidator {
             val uri = URI(trimmed)
             val scheme = uri.scheme?.lowercase() ?: return false
             if (scheme != "http" && scheme != "https") return false
-            val host = uri.host ?: return false
+            val host = uri.host?.lowercase() ?: return false
+            if (host == "localhost" || host == "127.0.0.1") return false
             host.contains('.') && !host.startsWith('.') && !host.endsWith('.')
         } catch (_: Exception) {
             false
@@ -40,17 +43,27 @@ object JobFreshnessValidator {
 
     /**
      * Regra obrigatoria (Secao 9 da ESPECIFICACAO_V1_CAREERHUB.md):
-     * - Encerrada quando a fonte confirmar encerramento.
-     * - Ativa confirmada SOMENTE quando:
+     * - Encerrada (CLOSED) quando a fonte confirmar encerramento/remocao (ex.: HTTP 404/410)
+     *   OU quando expiresAtMillis estiver vencido (<= nowMillis) / invalido (< publishedAtMillis).
+     * - Ativa confirmada (ACTIVE_CONFIRMED) SOMENTE quando:
      *   1) Fonte oficial/autorizada indicar candidatura aberta (officialOpenConfirmed == true
      *      e sourceKind == OFFICIAL_ATS ou COMPANY_CAREERS);
      *   2) applyUrl e sourceUrl sao URLs http/https validas;
-     *   3) verifiedAtMillis esta presente e dentro dos ultimos 7 dias corridos (0..7 dias).
-     * - Nunca marcar como confirmada apenas por consultar um agregador ou por data de publicacao recente.
+     *   3) verifiedAtMillis esta presente, nao e futuro (> CLOCK_SKEW_MS) e esta dentro dos ultimos 7 dias;
+     *   4) publishedAtMillis (se presente) nao esta no futuro (> CLOCK_SKEW_MS).
+     * - Vagas de agregadores nunca se tornam ACTIVE_CONFIRMED apenas por serem recentes.
      */
     fun evaluateFreshness(input: FreshnessCheckInput, nowMillis: Long): JobFreshnessStatus {
         if (input.isExplicitlyClosed) {
             return JobFreshnessStatus.CLOSED
+        }
+        if (input.expiresAtMillis != null) {
+            if (input.expiresAtMillis <= nowMillis) {
+                return JobFreshnessStatus.CLOSED
+            }
+            if (input.publishedAtMillis != null && input.expiresAtMillis < input.publishedAtMillis) {
+                return JobFreshnessStatus.CLOSED
+            }
         }
         if (!isValidHttpUrl(input.applyUrl) || !isValidHttpUrl(input.sourceUrl)) {
             return JobFreshnessStatus.UNCONFIRMED
@@ -61,8 +74,14 @@ object JobFreshnessValidator {
             return JobFreshnessStatus.UNCONFIRMED
         }
         val verifiedAt = input.verifiedAtMillis ?: return JobFreshnessStatus.UNCONFIRMED
+        if (verifiedAt <= 0L || verifiedAt > nowMillis + CLOCK_SKEW_MS) {
+            return JobFreshnessStatus.UNCONFIRMED
+        }
+        if (input.publishedAtMillis != null && input.publishedAtMillis > nowMillis + CLOCK_SKEW_MS) {
+            return JobFreshnessStatus.UNCONFIRMED
+        }
         val age = nowMillis - verifiedAt
-        return if (age in 0..SEVEN_DAYS_MS) {
+        return if (age <= SEVEN_DAYS_MS) {
             JobFreshnessStatus.ACTIVE_CONFIRMED
         } else {
             JobFreshnessStatus.UNCONFIRMED

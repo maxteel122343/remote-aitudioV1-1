@@ -260,7 +260,7 @@ fun BuscarScreen(
                                         Text("Nenhum resultado com os filtros atuais", style = MaterialTheme.typography.titleMedium)
                                         Spacer(Modifier.height(4.dp))
                                         Text(
-                                            "Sugestoes: remova restricoes de tecnologia/senioridade, limpe filtros ou ative a exibicao opcional de vagas com disponibilidade nao confirmada (> 7 dias).",
+                                            "Sugestoes: remova restricoes de tecnologia/senioridade, limpe filtros ou ative a exibicao opcional de vagas sem confirmacao oficial (agregadores ou verificacao > 7 dias).",
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )

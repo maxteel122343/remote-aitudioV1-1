@@ -37,6 +37,7 @@ export interface Job {
   additionalSources: string[];
   publishedAtMillis: number | null;
   verifiedAtMillis: number | null;
+  expiresAtMillis?: number | null;
   officialOpenConfirmed: boolean;
   freshnessStatus: JobFreshnessStatus;
   dedupKey: string;

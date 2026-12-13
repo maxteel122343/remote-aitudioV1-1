@@ -336,7 +336,7 @@ fun HojeScreen(
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                "Configure suas preferencias ou explore vagas e o diretorio de empresas remotas.",
+                                "Nenhuma vaga com confirmacao oficial aberta nos ultimos 7 dias (ATS oficial ou catalogo Supabase). Vagas de agregadores permanecem como 'Disponibilidade nao confirmada' e podem ser exploradas em Buscar.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

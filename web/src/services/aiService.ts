@@ -14,6 +14,7 @@ import type {
   SearchFilters,
 } from '../domain/types.ts';
 import { createDefaultFilters } from '../domain/types.ts';
+import { getCurrentAccessToken } from './supabaseClient.ts';
 
 const AI_ENDPOINT_URL = String(import.meta.env.VITE_AI_ENDPOINT_URL ?? '').trim().replace(/\/+$/, '');
 
@@ -63,9 +64,16 @@ async function postAiJson<T>(route: string, body: Record<string, unknown>): Prom
       'Servico de IA (Cloudflare Workers AI) nao configurado neste ambiente (VITE_AI_ENDPOINT_URL). Nenhuma resposta simulada sera gerada.',
     );
   }
+  const accessToken = await getCurrentAccessToken();
+  if (!accessToken) {
+    throw new Error('Entre na sua conta antes de enviar consultas para o Assistente IA autenticado.');
+  }
   const res = await fetch(`${AI_ENDPOINT_URL}${route}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
     body: JSON.stringify(body),
   });
   const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
@@ -310,7 +318,10 @@ async function extractPdfLocally(bytes: Uint8Array): Promise<string> {
   return chunks.join(' ').replace(/\s+/g, ' ').trim();
 }
 
-export async function extractResumeFile(file: File): Promise<{
+export async function extractResumeFile(
+  file: File,
+  options?: { consentGranted?: boolean },
+): Promise<{
   format: 'PDF' | 'DOCX' | 'UNKNOWN';
   mimeType: string;
   bytes: Uint8Array;
@@ -331,28 +342,38 @@ export async function extractResumeFile(file: File): Promise<{
     };
   }
 
-  if (isAiEndpointConfigured()) {
-    try {
-      const form = new FormData();
-      form.append('file', file);
-      const res = await fetch(`${AI_ENDPOINT_URL}/api/resume/extract`, { method: 'POST', body: form });
-      const payload = (await res.json()) as {
-        state?: ResumeProcessingState;
-        extractedText?: string;
-        errorDetail?: string;
-      };
-      if (payload.state) {
-        return {
-          format: validation.format,
-          mimeType: validation.mimeType,
-          bytes,
-          state: payload.state,
-          extractedText: payload.extractedText ?? '',
-          errorDetail: payload.errorDetail ?? '',
+  if (isAiEndpointConfigured() && options?.consentGranted) {
+    const accessToken = await getCurrentAccessToken();
+    if (accessToken) {
+      try {
+        const form = new FormData();
+        form.append('consentGranted', 'true');
+        form.append('file', file);
+        const res = await fetch(`${AI_ENDPOINT_URL}/api/resume/extract`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+          },
+          body: form,
+        });
+        const payload = (await res.json()) as {
+          state?: ResumeProcessingState;
+          extractedText?: string;
+          errorDetail?: string;
         };
+        if (payload.state) {
+          return {
+            format: validation.format,
+            mimeType: validation.mimeType,
+            bytes,
+            state: payload.state,
+            extractedText: payload.extractedText ?? '',
+            errorDetail: payload.errorDetail ?? '',
+          };
+        }
+      } catch {
+        // Fallback to local parser below if endpoint unreachable during upload extraction
       }
-    } catch {
-      // Fallback to local parser below if endpoint unreachable during upload extraction
     }
   }
 

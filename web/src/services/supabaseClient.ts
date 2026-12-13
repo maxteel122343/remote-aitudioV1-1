@@ -80,6 +80,13 @@ export async function getCurrentAuthSession(): Promise<AuthSessionSummary | null
   return toSessionSummary(data.session);
 }
 
+export async function getCurrentAccessToken(): Promise<string | null> {
+  const sb = getSupabase();
+  if (!sb) return null;
+  const { data } = await sb.auth.getSession();
+  return data.session?.access_token ?? null;
+}
+
 export function subscribeAuthState(cb: (session: AuthSessionSummary | null) => void): () => void {
   const sb = getSupabase();
   if (!sb) return () => {};
@@ -135,6 +142,19 @@ export async function fetchCatalogJobsRows(): Promise<Array<Record<string, unkno
     .select('*')
     .order('verified_at', { ascending: false, nullsFirst: false })
     .limit(120);
+  if (error || !Array.isArray(data)) return [];
+  return data as Array<Record<string, unknown>>;
+}
+
+export async function fetchOfficialSourcesRows(): Promise<Array<Record<string, unknown>>> {
+  const sb = getSupabase();
+  if (!sb) return [];
+  const { data, error } = await sb
+    .from('sources')
+    .select('*')
+    .in('source_type', ['official_ats', 'company_careers'])
+    .eq('status', 'active')
+    .eq('official_confirmation_capable', true);
   if (error || !Array.isArray(data)) return [];
   return data as Array<Record<string, unknown>>;
 }

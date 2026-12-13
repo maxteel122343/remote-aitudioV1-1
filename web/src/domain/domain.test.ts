@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   evaluateFreshness,
   isValidHttpUrl,
+  parseGreenhouseBoardJobs,
+  parseLeverPostingsJobs,
   parseRemotiveJobs,
   parseHimalayasJobs,
   parseSupabaseCatalogJobs,
@@ -118,7 +120,7 @@ describe('Web Job Freshness & Official Verification Rules', () => {
     assert.equal(him[0].freshnessStatus, 'UNCONFIRMED');
   });
 
-  it('marks official ATS Supabase catalog rows <= 7 days as ACTIVE_CONFIRMED', () => {
+  it('marks official ATS Supabase catalog rows <= 7 days as ACTIVE_CONFIRMED and expired rows as CLOSED', () => {
     const rows = parseSupabaseCatalogJobs(
       [
         {
@@ -131,14 +133,84 @@ describe('Web Job Freshness & Official Verification Rules', () => {
           is_explicitly_closed: false,
           verified_at: new Date(NOW - 2 * DAY_MS).toISOString(),
           published_at: new Date(NOW - 3 * DAY_MS).toISOString(),
+          expires_at: new Date(NOW + 10 * DAY_MS).toISOString(),
           eligibility_display: 'LATAM',
           eligible_regions: ['Brazil', 'LATAM'],
+        },
+        {
+          id: 'ats_expired',
+          title: 'Expired Role',
+          company: 'VerifiedCo',
+          apply_url: 'https://boards.greenhouse.io/verified/jobs/2',
+          source_url: 'https://boards.greenhouse.io/verified/jobs/2',
+          official_open_confirmed: true,
+          is_explicitly_closed: false,
+          verified_at: new Date(NOW - DAY_MS).toISOString(),
+          published_at: new Date(NOW - 3 * DAY_MS).toISOString(),
+          expires_at: new Date(NOW - 1000).toISOString(),
         },
       ],
       NOW,
       new Map(),
     );
     assert.equal(rows[0].freshnessStatus, 'ACTIVE_CONFIRMED');
+    assert.equal(rows[1].freshnessStatus, 'CLOSED');
+  });
+
+  it('parses Greenhouse and Lever official ATS feeds with expiration and source tracking', () => {
+    const gh = parseGreenhouseBoardJobs(
+      {
+        jobs: [
+          {
+            id: 77,
+            title: 'Senior TypeScript Engineer',
+            absolute_url: 'https://boards.greenhouse.io/acme/jobs/77',
+            updated_at: '2026-12-09T10:00:00Z',
+            expires_at: new Date(NOW + 5 * DAY_MS).toISOString(),
+            location: { name: 'Remote - LATAM' },
+            content: '<p>TypeScript and React role</p>',
+          },
+          {
+            id: 78,
+            title: 'Expired GH Role',
+            absolute_url: 'https://boards.greenhouse.io/acme/jobs/78',
+            updated_at: '2026-12-01T10:00:00Z',
+            expires_at: new Date(NOW - DAY_MS).toISOString(),
+            location: { name: 'Remote' },
+          },
+        ],
+      },
+      'Acme',
+      'https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true',
+      NOW,
+      new Map(),
+    );
+    assert.equal(gh.length, 2);
+    assert.equal(gh[0].freshnessStatus, 'ACTIVE_CONFIRMED');
+    assert.equal(gh[0].sourceUrl, 'https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true');
+    assert.equal(gh[1].freshnessStatus, 'CLOSED');
+
+    const lever = parseLeverPostingsJobs(
+      [
+        {
+          id: 'lev-1',
+          text: 'Backend Engineer',
+          hostedUrl: 'https://jobs.lever.co/globex/lev-1',
+          applyUrl: 'https://jobs.lever.co/globex/lev-1/apply',
+          createdAt: NOW - DAY_MS,
+          workplaceType: 'remote',
+          categories: { location: 'Brazil', commitment: 'full-time' },
+          descriptionPlain: 'Go and PostgreSQL role',
+        },
+      ],
+      'Globex',
+      'https://api.lever.co/v0/postings/globex?mode=json',
+      NOW,
+      new Map(),
+    );
+    assert.equal(lever.length, 1);
+    assert.equal(lever[0].freshnessStatus, 'ACTIVE_CONFIRMED');
+    assert.match(lever[0].sourceName, /Lever ATS oficial/);
   });
 });
 

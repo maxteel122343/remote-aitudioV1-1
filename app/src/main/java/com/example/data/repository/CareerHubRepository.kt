@@ -55,6 +55,9 @@ class CareerHubRepository(
     val authSessionFlow: Flow<SupabaseSession?> = supabaseClient.sessionFlow
     val isSupabaseConfigured: Boolean get() = supabaseClient.isConfigured
 
+    suspend fun migrateLegacySessionIfNeeded(): Result<Boolean> =
+        supabaseClient.migrateLegacySessionIfNeeded()
+
     val profileFlow: Flow<CandidateProfile> = dao.observeProfile().map { entity ->
         entity?.toDomain() ?: CandidateProfile()
     }
