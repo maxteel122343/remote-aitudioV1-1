@@ -147,7 +147,7 @@ object MatchingEngine {
                     if (!blob.contains(q)) return@filter false
                 }
                 if (country.isNotBlank()) {
-                    val eligBlob = "${job.eligibilityDisplay} ${job.eligibleRegions.joinToString(" ")}".lowercase()
+                    val eligBlob = "${job.eligibilityDisplay} ${job.eligibleRegions.joinToString(" ")}".trim().lowercase()
                     val isUnknown = eligBlob == "nao informado" || eligBlob.isBlank()
                     val matchesBrazil = (country == "brasil" || country == "brazil") &&
                         (latamKeywords.any { it in eligBlob } || globalKeywords.any { it in eligBlob })

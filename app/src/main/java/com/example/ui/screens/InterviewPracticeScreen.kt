@@ -34,12 +34,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.compose.material3.CircularProgressIndicator
 import com.example.model.CandidateProfile
 import com.example.model.InterviewPracticeMode
 import com.example.model.InterviewPracticeSessionItem
 import com.example.model.Job
+import com.example.ui.components.AiServiceNoticeBanner
 import com.example.ui.components.CareerHubCard
-import com.example.ui.components.FirebaseAiNoticeBanner
 import com.example.ui.viewmodel.InterviewPracticeUiState
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -50,7 +51,8 @@ fun InterviewPracticeScreen(
     availableJobs: List<Job>,
     savedSessions: List<InterviewPracticeSessionItem>,
     profile: CandidateProfile,
-    firebaseNotice: String,
+    aiNotice: String,
+    onGrantAiConsent: (Boolean) -> Unit,
     onBack: () -> Unit,
     onStartPractice: (Job, InterviewPracticeMode) -> Unit,
     onSubmitAnswer: (String) -> Unit,
@@ -90,7 +92,43 @@ fun InterviewPracticeScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item {
-                FirebaseAiNoticeBanner(text = firebaseNotice)
+                AiServiceNoticeBanner(text = aiNotice)
+            }
+
+            if (uiState.isGenerating) {
+                item {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator()
+                        Text("Consultando Workers AI...")
+                    }
+                }
+            }
+
+            uiState.errorMessage?.let { err ->
+                item {
+                    CareerHubCard(containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)) {
+                        Text("Falha na pratica com IA", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
+                        Spacer(Modifier.height(4.dp))
+                        Text(err, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+
+            if (!profile.aiConsentGranted) {
+                item {
+                    CareerHubCard {
+                        Text("Consentimento explicito necessario", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Antes de enviar suas respostas de entrevista para analise da IA, autorize o uso contextual do seu perfil e respostas.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Button(onClick = { onGrantAiConsent(true) }) {
+                            Text("Autorizar uso de IA na pratica")
+                        }
+                    }
+                }
             }
 
             if (!uiState.isActive && !uiState.isFinished) {
@@ -134,7 +172,7 @@ fun InterviewPracticeScreen(
                                         onStartPractice(selectedJob, pickedMode)
                                     }
                                 },
-                                enabled = selectedJob != null,
+                                enabled = selectedJob != null && profile.aiConsentGranted && !uiState.isGenerating,
                                 modifier = Modifier.fillMaxWidth().testTag("start_interview_button")
                             ) {
                                 Text("Iniciar pratica")

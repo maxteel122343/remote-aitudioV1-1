@@ -2,8 +2,11 @@ package com.example.ui.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.repository.AuthRequiredException
 import com.example.data.repository.CareerHubRepository
 import com.example.data.repository.MatchingEngine
+import com.example.data.supabase.SignUpResult
+import com.example.data.supabase.SupabaseSession
 import com.example.model.AppNotificationItem
 import com.example.model.ApplicationStatus
 import com.example.model.CandidateProfile
@@ -29,6 +32,11 @@ import kotlinx.coroutines.launch
 class CareerHubViewModel(
     private val repository: CareerHubRepository
 ) : ViewModel() {
+
+    val isSupabaseConfigured: Boolean = repository.isSupabaseConfigured
+
+    val authSession: StateFlow<SupabaseSession?> = repository.authSessionFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     val profile: StateFlow<CandidateProfile> = repository.profileFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CandidateProfile())
@@ -66,6 +74,18 @@ class CareerHubViewModel(
     private val _statusBannerMessage = MutableStateFlow<String?>(null)
     val statusBannerMessage: StateFlow<String?> = _statusBannerMessage.asStateFlow()
 
+    private val _showAuthSheet = MutableStateFlow(false)
+    val showAuthSheet: StateFlow<Boolean> = _showAuthSheet.asStateFlow()
+
+    private val _authLoading = MutableStateFlow(false)
+    val authLoading: StateFlow<Boolean> = _authLoading.asStateFlow()
+
+    private val _authMessage = MutableStateFlow<String?>(null)
+    val authMessage: StateFlow<String?> = _authMessage.asStateFlow()
+
+    private val _pendingSyncConflict = MutableStateFlow(false)
+    val pendingSyncConflict: StateFlow<Boolean> = _pendingSyncConflict.asStateFlow()
+
     val searchResults: StateFlow<List<JobMatchEvaluation>> = combine(
         _liveJobsState,
         _filters,
@@ -94,6 +114,13 @@ class CareerHubViewModel(
     init {
         loadCatalogs()
         refreshLiveJobs()
+        viewModelScope.launch {
+            repository.authSessionFlow.collect { session ->
+                if (session != null && !_pendingSyncConflict.value) {
+                    repository.syncFromCloud()
+                }
+            }
+        }
     }
 
     private fun loadCatalogs() {
@@ -101,6 +128,143 @@ class CareerHubViewModel(
             _companies.value = repository.getCompanies()
             _jobBoards.value = repository.getJobBoards()
         }
+    }
+
+    fun openAuthSheet() {
+        _authMessage.value = null
+        _showAuthSheet.value = true
+    }
+
+    fun dismissAuthSheet() {
+        _showAuthSheet.value = false
+        _authMessage.value = null
+    }
+
+    fun clearAuthMessage() {
+        _authMessage.value = null
+    }
+
+    fun signIn(email: String, password: String) {
+        if (email.isBlank() || password.length < 6) {
+            _authMessage.value = "Informe um e-mail valido e senha com pelo menos 6 caracteres."
+            return
+        }
+        viewModelScope.launch {
+            _authLoading.value = true
+            _authMessage.value = null
+            val hadLocalData = repository.hasLocalStoredRecords()
+            repository.signIn(email, password).fold(
+                onSuccess = {
+                    _authLoading.value = false
+                    _showAuthSheet.value = false
+                    if (hadLocalData) {
+                        _pendingSyncConflict.value = true
+                    } else {
+                        repository.syncFromCloud().fold(
+                            onSuccess = { _statusBannerMessage.value = "Conta conectada e dados sincronizados." },
+                            onFailure = { err ->
+                                _statusBannerMessage.value = err.localizedMessage ?: "Conectado, mas falhou ao sincronizar."
+                            }
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _authLoading.value = false
+                    _authMessage.value = err.localizedMessage ?: "Falha ao entrar na conta."
+                }
+            )
+        }
+    }
+
+    fun signUp(email: String, password: String) {
+        if (email.isBlank() || password.length < 6) {
+            _authMessage.value = "Informe um e-mail valido e senha com pelo menos 6 caracteres."
+            return
+        }
+        viewModelScope.launch {
+            _authLoading.value = true
+            _authMessage.value = null
+            val hadLocalData = repository.hasLocalStoredRecords()
+            repository.signUp(email, password).fold(
+                onSuccess = { result ->
+                    _authLoading.value = false
+                    when (result) {
+                        is SignUpResult.Authenticated -> {
+                            _showAuthSheet.value = false
+                            if (hadLocalData) {
+                                _pendingSyncConflict.value = true
+                            } else {
+                                repository.syncFromCloud()
+                                _statusBannerMessage.value = "Cadastro concluido e sessao iniciada."
+                            }
+                        }
+                        is SignUpResult.ConfirmationRequired -> {
+                            _authMessage.value = "Conta criada. Confirme o e-mail enviado para ${result.email} antes de entrar."
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    _authLoading.value = false
+                    _authMessage.value = err.localizedMessage ?: "Nao foi possivel criar a conta."
+                }
+            )
+        }
+    }
+
+    fun sendPasswordReset(email: String) {
+        if (email.isBlank()) {
+            _authMessage.value = "Informe seu e-mail para recuperar a senha."
+            return
+        }
+        viewModelScope.launch {
+            _authLoading.value = true
+            _authMessage.value = null
+            repository.sendPasswordReset(email).fold(
+                onSuccess = {
+                    _authLoading.value = false
+                    _authMessage.value = "Se o e-mail existir, enviamos o link de recuperacao de senha."
+                },
+                onFailure = { err ->
+                    _authLoading.value = false
+                    _authMessage.value = err.localizedMessage ?: "Falha ao enviar recuperacao de senha."
+                }
+            )
+        }
+    }
+
+    fun resolveSyncConflict(pushLocal: Boolean?) {
+        viewModelScope.launch {
+            _pendingSyncConflict.value = false
+            when (pushLocal) {
+                true -> {
+                    repository.pushLocalRecordsToCloudAndSync().fold(
+                        onSuccess = { _statusBannerMessage.value = "Dados locais enviados e sincronizados com sua conta." },
+                        onFailure = { err -> _statusBannerMessage.value = err.localizedMessage ?: "Falha ao enviar dados locais." }
+                    )
+                }
+                false -> {
+                    repository.syncFromCloud().fold(
+                        onSuccess = { _statusBannerMessage.value = "Dados da conta carregados com sucesso." },
+                        onFailure = { err -> _statusBannerMessage.value = err.localizedMessage ?: "Falha ao carregar dados da conta." }
+                    )
+                }
+                null -> {
+                    repository.signOut()
+                    _statusBannerMessage.value = "Login cancelado; seus dados locais foram preservados."
+                }
+            }
+        }
+    }
+
+    fun signOut() {
+        viewModelScope.launch {
+            repository.signOut()
+            _statusBannerMessage.value = "Sessao encerrada. Voce pode continuar explorando vagas sem conta."
+        }
+    }
+
+    fun showInfoMessage(message: String) {
+        _statusBannerMessage.value = message
     }
 
     fun refreshLiveJobs() {
@@ -153,18 +317,31 @@ class CareerHubViewModel(
             ?: list.firstOrNull { lower.isNotBlank() && it.name.trim().lowercase().contains(lower) }
     }
 
+    private fun handleMutationFailure(err: Throwable) {
+        if (err is AuthRequiredException) {
+            _showAuthSheet.value = true
+        }
+        _statusBannerMessage.value = err.localizedMessage ?: "Nao foi possivel salvar a alteracao."
+    }
+
     fun saveProfile(updated: CandidateProfile) {
         viewModelScope.launch {
-            repository.saveProfile(updated)
-            _statusBannerMessage.value = "Perfil atualizado."
+            repository.saveProfile(updated).fold(
+                onSuccess = { _statusBannerMessage.value = "Perfil atualizado e sincronizado." },
+                onFailure = { handleMutationFailure(it) }
+            )
         }
     }
 
     fun toggleSavedJob(job: Job) {
         viewModelScope.launch {
             val isSaved = savedJobs.value.any { it.job.id == job.id }
-            repository.toggleSavedJob(job, isSaved)
-            _statusBannerMessage.value = if (isSaved) "Vaga removida das salvas." else "Vaga salva."
+            repository.toggleSavedJob(job, isSaved).fold(
+                onSuccess = {
+                    _statusBannerMessage.value = if (isSaved) "Vaga removida das salvas." else "Vaga salva na conta."
+                },
+                onFailure = { handleMutationFailure(it) }
+            )
         }
     }
 
@@ -175,24 +352,28 @@ class CareerHubViewModel(
                 filters = _filters.value,
                 alertsEnabled = enableAlerts,
                 frequency = frequency
+            ).fold(
+                onSuccess = {
+                    _statusBannerMessage.value = if (enableAlerts) {
+                        "Busca salva com alertas internos ativados."
+                    } else {
+                        "Busca salva sem alertas automaticos."
+                    }
+                },
+                onFailure = { handleMutationFailure(it) }
             )
-            _statusBannerMessage.value = if (enableAlerts) {
-                "Busca salva com alertas internos ativados."
-            } else {
-                "Busca salva sem alertas automaticos."
-            }
         }
     }
 
     fun toggleSavedSearchAlert(item: SavedSearchItem, enabled: Boolean, frequency: String) {
         viewModelScope.launch {
-            repository.updateSearchAlerts(item, enabled, frequency)
+            repository.updateSearchAlerts(item, enabled, frequency).onFailure { handleMutationFailure(it) }
         }
     }
 
     fun deleteSavedSearch(id: Long) {
         viewModelScope.launch {
-            repository.deleteSavedSearch(id)
+            repository.deleteSavedSearch(id).onFailure { handleMutationFailure(it) }
         }
     }
 
@@ -219,23 +400,31 @@ class CareerHubViewModel(
                 status = status,
                 notes = notes
             )
-            repository.upsertApplication(item)
-            _pendingExternalApplyJob.value = null
-            _statusBannerMessage.value = "Candidatura registrada como '${status.labelPt}'."
+            repository.upsertApplication(item).fold(
+                onSuccess = {
+                    _pendingExternalApplyJob.value = null
+                    _statusBannerMessage.value = "Candidatura registrada como '${status.labelPt}'."
+                },
+                onFailure = { handleMutationFailure(it) }
+            )
         }
     }
 
     fun updateApplication(item: JobApplicationItem) {
         viewModelScope.launch {
-            repository.upsertApplication(item)
-            _statusBannerMessage.value = "Candidatura atualizada."
+            repository.upsertApplication(item).fold(
+                onSuccess = { _statusBannerMessage.value = "Candidatura atualizada." },
+                onFailure = { handleMutationFailure(it) }
+            )
         }
     }
 
     fun deleteApplication(id: Long) {
         viewModelScope.launch {
-            repository.deleteApplication(id)
-            _statusBannerMessage.value = "Candidatura removida."
+            repository.deleteApplication(id).fold(
+                onSuccess = { _statusBannerMessage.value = "Candidatura removida." },
+                onFailure = { handleMutationFailure(it) }
+            )
         }
     }
 
@@ -246,19 +435,23 @@ class CareerHubViewModel(
             } else {
                 item.copy(nextActionDone = completed)
             }
-            repository.upsertApplication(updated)
+            repository.upsertApplication(updated).onFailure { handleMutationFailure(it) }
         }
     }
 
     fun submitJobFeedback(jobId: String, type: JobFeedbackType) {
         viewModelScope.launch {
-            repository.submitJobFeedback(jobId, type)
-            val msg = when (type) {
-                JobFeedbackType.RELEVANT -> "Vaga marcada como relevante para ordenar seus resultados."
-                JobFeedbackType.NOT_INTERESTED -> "Vaga ocultada dos resultados atuais."
-                JobFeedbackType.INCORRECT_DATA -> "Registro de informacao incorreta salvo localmente."
-            }
-            _statusBannerMessage.value = msg
+            repository.submitJobFeedback(jobId, type).fold(
+                onSuccess = {
+                    val msg = when (type) {
+                        JobFeedbackType.RELEVANT -> "Vaga marcada como relevante para ordenar seus resultados."
+                        JobFeedbackType.NOT_INTERESTED -> "Vaga ocultada dos resultados atuais."
+                        JobFeedbackType.INCORRECT_DATA -> "Registro de informacao incorreta salvo na conta."
+                    }
+                    _statusBannerMessage.value = msg
+                },
+                onFailure = { handleMutationFailure(it) }
+            )
         }
     }
 
@@ -270,12 +463,17 @@ class CareerHubViewModel(
         viewModelScope.launch { repository.markAllNotificationsRead() }
     }
 
-    suspend fun exportLocalDataJson(): String = repository.exportLocalDataSnapshot()
+    suspend fun exportLocalDataJson(): String =
+        repository.exportAccountDataJson().getOrElse { err ->
+            "{\"error\": \"${err.localizedMessage ?: "Falha ao exportar dados"}\"}"
+        }
 
     fun deleteAllUserData() {
         viewModelScope.launch {
-            repository.deleteAllUserData()
-            _statusBannerMessage.value = "Todos os dados locais foram apagados."
+            repository.deleteAllUserData().fold(
+                onSuccess = { _statusBannerMessage.value = "Todos os dados da conta e cache local foram apagados." },
+                onFailure = { handleMutationFailure(it) }
+            )
         }
     }
 

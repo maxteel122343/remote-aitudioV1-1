@@ -30,14 +30,21 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -263,7 +270,7 @@ fun JobCard(
 }
 
 @Composable
-fun FirebaseAiNoticeBanner(
+fun AiServiceNoticeBanner(
     text: String,
     modifier: Modifier = Modifier
 ) {
@@ -372,4 +379,136 @@ fun formatDateShortPt(millis: Long?): String {
         diffDays in 2..7 -> "Ha $diffDays dias"
         else -> SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).format(Date(millis))
     }
+}
+
+private enum class AuthDialogMode(val label: String) {
+    LOGIN("Entrar"),
+    SIGNUP("Criar conta"),
+    RESET("Recuperar senha")
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun AuthModalDialog(
+    isSupabaseConfigured: Boolean,
+    isLoading: Boolean,
+    statusMessage: String?,
+    onSignIn: (String, String) -> Unit,
+    onSignUp: (String, String) -> Unit,
+    onResetPassword: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var mode by remember { mutableStateOf(AuthDialogMode.LOGIN) }
+    var email by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Conta CareerHub (Supabase)") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Voce pode explorar vagas e empresas sem conta. Para salvar perfil, vagas, candidaturas e curriculos com seguranca, entre na sua conta.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (!isSupabaseConfigured) {
+                    Text(
+                        "Supabase nao configurado neste build (SUPABASE_URL / SUPABASE_ANON_KEY).",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    AuthDialogMode.entries.forEach { m ->
+                        FilterChip(
+                            selected = mode == m,
+                            onClick = { mode = m },
+                            label = { Text(m.label) }
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = email,
+                    onValueChange = { email = it },
+                    label = { Text("E-mail") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("auth_email_input")
+                )
+                if (mode != AuthDialogMode.RESET) {
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("Senha (minimo 6 caracteres)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("auth_password_input")
+                    )
+                }
+                if (!statusMessage.isNullOrBlank()) {
+                    Text(
+                        text = statusMessage,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                if (isLoading) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Conectando...")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    when (mode) {
+                        AuthDialogMode.LOGIN -> onSignIn(email, password)
+                        AuthDialogMode.SIGNUP -> onSignUp(email, password)
+                        AuthDialogMode.RESET -> onResetPassword(email)
+                    }
+                },
+                enabled = !isLoading && isSupabaseConfigured,
+                modifier = Modifier.testTag("auth_submit_button")
+            ) {
+                Text(mode.label)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Continuar sem conta") }
+        }
+    )
+}
+
+@Composable
+fun SyncConflictDialog(
+    onPushLocalToCloud: () -> Unit,
+    onUseCloudOnly: () -> Unit,
+    onCancelAndPreserveLocal: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onCancelAndPreserveLocal,
+        title = { Text("Dados locais encontrados") },
+        text = {
+            Text(
+                "Existem registros salvos localmente neste dispositivo. Para nunca descartar nem mesclar dados silenciosamente, escolha como deseja prosseguir:"
+            )
+        },
+        confirmButton = {
+            Button(onClick = onPushLocalToCloud) {
+                Text("Enviar dados locais para a conta")
+            }
+        },
+        dismissButton = {
+            Column {
+                OutlinedButton(onClick = onUseCloudOnly) {
+                    Text("Carregar apenas dados da conta")
+                }
+                TextButton(onClick = onCancelAndPreserveLocal) {
+                    Text("Cancelar e manter local (desconectar)")
+                }
+            }
+        }
+    )
 }

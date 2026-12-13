@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.DeleteForever
@@ -46,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.data.supabase.SupabaseSession
 import com.example.model.AppNotificationItem
 import com.example.model.CandidateProfile
 import com.example.ui.components.CareerHubCard
@@ -55,6 +58,10 @@ import kotlinx.coroutines.launch
 @Composable
 fun PerfilScreen(
     profile: CandidateProfile,
+    authSession: SupabaseSession?,
+    isSupabaseConfigured: Boolean,
+    onOpenAuth: () -> Unit,
+    onSignOut: () -> Unit,
     onSaveProfile: (CandidateProfile) -> Unit,
     onOpenOnboarding: () -> Unit,
     onOpenResumeHub: () -> Unit,
@@ -70,6 +77,7 @@ fun PerfilScreen(
     var residenceCountry by remember(profile) { mutableStateOf(profile.residenceCountry) }
     var eligibleText by remember(profile) { mutableStateOf(profile.eligibleCountries.joinToString(", ")) }
     var workModesText by remember(profile) { mutableStateOf(profile.workModes.joinToString(", ")) }
+    var contractTypesText by remember(profile) { mutableStateOf(profile.contractTypes.joinToString(", ")) }
     var languagesText by remember(profile) { mutableStateOf(profile.languages.joinToString(", ")) }
     var timezonePref by remember(profile) { mutableStateOf(profile.timezonePreference) }
     var salaryOptional by remember(profile) { mutableStateOf(profile.optionalSalaryRange) }
@@ -103,6 +111,48 @@ fun PerfilScreen(
             ) {
                 Text("Perfil e preferencias", style = MaterialTheme.typography.headlineMedium)
                 TextButton(onClick = onOpenOnboarding) { Text("Assistente de perfil") }
+            }
+        }
+
+        item {
+            CareerHubCard(modifier = Modifier.testTag("perfil_account_card")) {
+                Text("Conta e sincronizacao (Supabase)", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(6.dp))
+                if (authSession != null) {
+                    Text(
+                        "Conectado como: ${authSession.email}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Seu perfil, vagas salvas, candidaturas e curriculos privados sincronizam entre Android e Web.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = onSignOut, modifier = Modifier.testTag("logout_button")) {
+                        Text("Sair da conta")
+                    }
+                } else {
+                    Text(
+                        "Modo visitante: voce pode explorar vagas sem conta. Para salvar perfil, vagas, candidaturas e curriculos, entre ou crie uma conta.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (!isSupabaseConfigured) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Variaveis SUPABASE_URL / SUPABASE_ANON_KEY nao configuradas neste build.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Button(onClick = onOpenAuth, modifier = Modifier.testTag("open_auth_button")) {
+                        Text("Entrar ou criar conta")
+                    }
+                }
             }
         }
 
@@ -195,6 +245,13 @@ fun PerfilScreen(
                 )
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
+                    value = contractTypesText,
+                    onValueChange = { contractTypesText = it },
+                    label = { Text("Tipo de contrato (ex.: CLT, PJ, Internacional)") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
                     value = languagesText,
                     onValueChange = { languagesText = it },
                     label = { Text("Idiomas") },
@@ -233,6 +290,7 @@ fun PerfilScreen(
                                 residenceCountry = residenceCountry.trim().ifBlank { "Brasil" },
                                 eligibleCountries = eligibleText.split(",").map { it.trim() }.filter { it.isNotBlank() },
                                 workModes = workModesText.split(",").map { it.trim() }.filter { it.isNotBlank() },
+                                contractTypes = contractTypesText.split(",").map { it.trim() }.filter { it.isNotBlank() },
                                 languages = languagesText.split(",").map { it.trim() }.filter { it.isNotBlank() },
                                 timezonePreference = timezonePref.trim(),
                                 optionalSalaryRange = salaryOptional.trim(),
@@ -301,7 +359,7 @@ fun PerfilScreen(
                 ) {
                     Icon(Icons.Filled.DeleteForever, contentDescription = null)
                     Spacer(Modifier.width(6.dp))
-                    Text("Excluir todos os meus dados locais")
+                    Text("Excluir todos os meus dados (conta e dispositivo)")
                 }
             }
         }
@@ -311,7 +369,7 @@ fun PerfilScreen(
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text("Excluir todos os dados?") },
-            text = { Text("Isso apagara perfil, vagas salvas, candidaturas, curriculos e sessoes salvas deste dispositivo.") },
+            text = { Text("Isso apagara perfil, vagas salvas, candidaturas, curriculos (incluindo arquivos no bucket privado) e sessoes salvas da sua conta e deste dispositivo.") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -352,7 +410,9 @@ fun OnboardingScreen(
     var skills by remember { mutableStateOf(initialProfile.skills.joinToString(", ")) }
     var residence by remember { mutableStateOf(initialProfile.residenceCountry.ifBlank { "Brasil" }) }
     var workMode by remember { mutableStateOf(initialProfile.workModes.firstOrNull() ?: "100% Remoto") }
+    var contractType by remember { mutableStateOf(initialProfile.contractTypes.firstOrNull() ?: "CLT / PJ") }
     var languages by remember { mutableStateOf(initialProfile.languages.joinToString(", ")) }
+    var timezonePref by remember { mutableStateOf(initialProfile.timezonePreference.ifBlank { "America/Sao_Paulo (UTC-3)" }) }
     var salaryOpt by remember { mutableStateOf(initialProfile.optionalSalaryRange) }
 
     Scaffold(
@@ -371,6 +431,7 @@ fun OnboardingScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
                 .padding(16.dp)
                 .testTag("onboarding_screen"),
             verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -417,19 +478,32 @@ fun OnboardingScreen(
                     )
                 }
                 4 -> {
-                    Text("5. Qual modelo de trabalho prefere?", style = MaterialTheme.typography.headlineMedium)
+                    Text("5. Qual modelo de trabalho e contrato prefere?", style = MaterialTheme.typography.headlineMedium)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("100% Remoto", "Remoto LATAM", "Hibrido").forEach { m ->
                             FilterChip(selected = workMode == m, onClick = { workMode = m }, label = { Text(m) })
                         }
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Text("Tipo de contrato:", style = MaterialTheme.typography.labelLarge)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("CLT / PJ", "Tempo integral", "Contrato internacional", "A definir").forEach { c ->
+                            FilterChip(selected = contractType == c, onClick = { contractType = c }, label = { Text(c) })
+                        }
+                    }
                 }
                 5 -> {
-                    Text("6. Quais idiomas atende?", style = MaterialTheme.typography.headlineMedium)
+                    Text("6. Quais idiomas e fuso horario atende?", style = MaterialTheme.typography.headlineMedium)
                     OutlinedTextField(
                         value = languages,
                         onValueChange = { languages = it },
                         label = { Text("Ex.: Portugues, Ingles (opcional)") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = timezonePref,
+                        onValueChange = { timezonePref = it },
+                        label = { Text("Fuso horario (ex.: America/Sao_Paulo, UTC-3)") },
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -449,8 +523,9 @@ fun OnboardingScreen(
                         Text("Nivel: $seniority")
                         Text("Tecnologias: ${skills.ifBlank { "Nao informado" }}")
                         Text("Residencia: ${residence.ifBlank { "Brasil" }}")
-                        Text("Modalidade: $workMode")
+                        Text("Modalidade: $workMode • Contrato: $contractType")
                         Text("Idiomas: ${languages.ifBlank { "Nao informado" }}")
+                        Text("Fuso: ${timezonePref.ifBlank { "Nao informado" }}")
                         Text("Salario opcional: ${salaryOpt.ifBlank { "Nao informado" }}")
                     }
                     Button(
@@ -462,7 +537,9 @@ fun OnboardingScreen(
                                     skills = skills.split(",").map { it.trim() }.filter { it.isNotBlank() },
                                     residenceCountry = residence.trim().ifBlank { "Brasil" },
                                     workModes = listOf(workMode),
+                                    contractTypes = if (contractType == "A definir") emptyList() else listOf(contractType),
                                     languages = languages.split(",").map { it.trim() }.filter { it.isNotBlank() },
+                                    timezonePreference = timezonePref.trim(),
                                     optionalSalaryRange = salaryOpt.trim(),
                                     onboardingCompleted = true
                                 )

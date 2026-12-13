@@ -71,9 +71,12 @@ data class ResumeDocumentEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val fileName: String,
     val format: String,
+    val storagePath: String = "",
+    val fileSizeBytes: Long = 0L,
     val extractedText: String,
     val processingState: String,
     val errorDetail: String = "",
+    val consentGranted: Boolean = false,
     val createdAtMillis: Long = System.currentTimeMillis()
 )
 

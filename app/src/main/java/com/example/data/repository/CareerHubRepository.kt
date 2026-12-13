@@ -12,6 +12,10 @@ import com.example.data.local.SavedJobEntity
 import com.example.data.local.SavedSearchEntity
 import com.example.data.network.AssetsCatalogRepository
 import com.example.data.network.LiveJobsService
+import com.example.data.supabase.RemoteUserSnapshot
+import com.example.data.supabase.SignUpResult
+import com.example.data.supabase.SupabaseClient
+import com.example.data.supabase.SupabaseSession
 import com.example.model.AppNotificationItem
 import com.example.model.ApplicationStatus
 import com.example.model.CandidateProfile
@@ -33,16 +37,23 @@ import com.example.model.SavedJobItem
 import com.example.model.SavedSearchItem
 import com.example.model.SearchFilters
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
+class AuthRequiredException : IllegalStateException("Faca login para salvar ou sincronizar seus dados na conta.")
+
 class CareerHubRepository(
     private val dao: CareerHubDao,
     private val assetsCatalog: AssetsCatalogRepository,
-    private val liveJobsService: LiveJobsService
+    private val liveJobsService: LiveJobsService,
+    private val supabaseClient: SupabaseClient
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+
+    val authSessionFlow: Flow<SupabaseSession?> = supabaseClient.sessionFlow
+    val isSupabaseConfigured: Boolean get() = supabaseClient.isConfigured
 
     val profileFlow: Flow<CandidateProfile> = dao.observeProfile().map { entity ->
         entity?.toDomain() ?: CandidateProfile()
@@ -84,10 +95,13 @@ class CareerHubRepository(
                 id = it.id,
                 fileName = it.fileName,
                 format = it.format,
+                storagePath = it.storagePath,
+                fileSizeBytes = it.fileSizeBytes,
                 extractedText = it.extractedText,
                 processingState = ResumeProcessingState.entries.firstOrNull { st -> st.name == it.processingState }
                     ?: ResumeProcessingState.READY,
                 errorDetail = it.errorDetail,
+                consentGranted = it.consentGranted,
                 createdAtMillis = it.createdAtMillis
             )
         }
@@ -163,14 +177,170 @@ class CareerHubRepository(
         return liveJobsService.fetchLiveJobs(companies)
     }
 
-    suspend fun saveProfile(profile: CandidateProfile) {
-        dao.upsertProfile(profile.copy(updatedAtMillis = System.currentTimeMillis()).toEntity())
+    // Auth operations
+    suspend fun signIn(email: String, password: String): Result<SupabaseSession> =
+        supabaseClient.signIn(email, password)
+
+    suspend fun signUp(email: String, password: String): Result<SignUpResult> =
+        supabaseClient.signUp(email, password)
+
+    suspend fun sendPasswordReset(email: String): Result<Unit> =
+        supabaseClient.sendPasswordReset(email)
+
+    suspend fun signOut(): Result<Unit> {
+        val res = supabaseClient.signOut()
+        // Never discard local data silently on logout unless user explicitly deletes it;
+        // however, to protect account privacy when switching accounts, we only clear on explicit delete or keep non-PII.
+        return res
     }
 
-    suspend fun toggleSavedJob(job: Job, currentlySaved: Boolean) {
+    suspend fun hasLocalStoredRecords(): Boolean {
+        val hasProfile = dao.getProfileOnce() != null
+        val hasSaved = dao.observeSavedJobs().first().isNotEmpty()
+        val hasApps = dao.observeApplications().first().isNotEmpty()
+        val hasSearches = dao.observeSavedSearches().first().isNotEmpty()
+        val hasResumes = dao.observeResumeDocuments().first().isNotEmpty() || dao.observeResumeVersions().first().isNotEmpty()
+        return hasProfile || hasSaved || hasApps || hasSearches || hasResumes
+    }
+
+    /**
+     * Sincroniza da nuvem (Supabase) para o cache local Room somente quando autenticado.
+     * Se houver dados locais antes da primeira sincronizacao, a UI decide explicitamente
+     * entre enviar dados locais ou carregar da nuvem (nunca descarta ou sobrescreve silenciosamente).
+     */
+    suspend fun syncFromCloud(): Result<RemoteUserSnapshot> {
+        val res = supabaseClient.fetchUserSnapshot()
+        res.onSuccess { snap ->
+            replaceLocalCacheWithSnapshot(snap)
+        }
+        return res
+    }
+
+    suspend fun pushLocalRecordsToCloudAndSync(): Result<Unit> {
+        if (supabaseClient.currentSession() == null) {
+            return Result.failure(AuthRequiredException())
+        }
+        return runCatching {
+            dao.getProfileOnce()?.toDomain()?.let { supabaseClient.upsertProfile(it).getOrThrow() }
+            savedJobsFlow.first().forEach { supabaseClient.upsertSavedJob(it.job).getOrThrow() }
+            savedSearchesFlow.first().forEach {
+                supabaseClient.insertSavedSearch(it.name, it.filters, it.alertsEnabled, it.frequency).getOrThrow()
+            }
+            applicationsFlow.first().forEach { supabaseClient.upsertApplication(it).getOrThrow() }
+            resumeVersionsFlow.first().forEach { supabaseClient.upsertResumeVersion(it).getOrThrow() }
+            interviewSessionsFlow.first().forEach { supabaseClient.insertInterviewSession(it).getOrThrow() }
+            jobFeedbackFlow.first().forEach { (jobId, type) -> supabaseClient.upsertJobFeedback(jobId, type).getOrThrow() }
+            val snap = supabaseClient.fetchUserSnapshot().getOrThrow()
+            replaceLocalCacheWithSnapshot(snap)
+        }
+    }
+
+    private suspend fun replaceLocalCacheWithSnapshot(snap: RemoteUserSnapshot) {
+        clearLocalTablesOnly()
+        snap.profile?.let { dao.upsertProfile(it.toEntity()) }
+        snap.savedJobs.forEach {
+            dao.upsertSavedJob(
+                SavedJobEntity(
+                    jobId = it.job.id,
+                    jobJson = json.encodeToString(it.job),
+                    savedAtMillis = it.savedAtMillis
+                )
+            )
+        }
+        snap.savedSearches.forEach {
+            dao.insertSavedSearch(
+                SavedSearchEntity(
+                    id = it.id,
+                    name = it.name,
+                    filtersJson = json.encodeToString(it.filters),
+                    alertsEnabled = it.alertsEnabled,
+                    frequency = it.frequency,
+                    createdAtMillis = it.createdAtMillis
+                )
+            )
+        }
+        snap.applications.forEach { dao.upsertApplication(it.toEntity()) }
+        snap.resumeDocuments.forEach {
+            dao.insertResumeDocument(
+                ResumeDocumentEntity(
+                    id = it.id,
+                    fileName = it.fileName,
+                    format = it.format,
+                    storagePath = it.storagePath,
+                    fileSizeBytes = it.fileSizeBytes,
+                    extractedText = it.extractedText,
+                    processingState = it.processingState.name,
+                    errorDetail = it.errorDetail,
+                    consentGranted = it.consentGranted,
+                    createdAtMillis = it.createdAtMillis
+                )
+            )
+        }
+        snap.resumeVersions.forEach {
+            dao.upsertResumeVersion(
+                ResumeVersionEntity(
+                    id = it.id,
+                    sourceDocumentId = it.sourceDocumentId,
+                    title = it.title,
+                    language = it.language.code,
+                    targetJobId = it.targetJobId,
+                    targetJobTitle = it.targetJobTitle,
+                    sectionsJson = json.encodeToString(it.sections),
+                    lastExportFormat = it.lastExportFormat,
+                    updatedAtMillis = it.updatedAtMillis
+                )
+            )
+        }
+        snap.interviewSessions.forEach {
+            dao.insertInterviewSession(
+                InterviewSessionEntity(
+                    id = it.id,
+                    jobId = it.jobId,
+                    jobTitle = it.jobTitle,
+                    company = it.company,
+                    mode = it.mode.name,
+                    turnsJson = json.encodeToString(it.turns),
+                    summary = it.summary,
+                    savedAtMillis = it.savedAtMillis
+                )
+            )
+        }
+        snap.notifications.forEach {
+            dao.insertNotification(
+                AppNotificationEntity(
+                    id = it.id,
+                    type = it.type,
+                    referenceId = it.referenceId,
+                    title = it.title,
+                    subtitle = it.subtitle,
+                    createdAtMillis = it.createdAtMillis,
+                    isRead = it.isRead
+                )
+            )
+        }
+        snap.jobFeedback.forEach { (jobId, type) ->
+            dao.upsertJobFeedback(JobFeedbackEntity(jobId = jobId, feedbackType = type.name))
+        }
+    }
+
+    private suspend fun requireAuthenticatedSession(): SupabaseSession {
+        return supabaseClient.currentSession() ?: throw AuthRequiredException()
+    }
+
+    suspend fun saveProfile(profile: CandidateProfile): Result<Unit> = runCatching {
+        requireAuthenticatedSession()
+        val updated = profile.copy(updatedAtMillis = System.currentTimeMillis())
+        supabaseClient.upsertProfile(updated).getOrThrow()
+        dao.upsertProfile(updated.toEntity())
+    }
+
+    suspend fun toggleSavedJob(job: Job, currentlySaved: Boolean): Result<Unit> = runCatching {
+        requireAuthenticatedSession()
         if (currentlySaved) {
+            supabaseClient.deleteSavedJob(job.id).getOrThrow()
             dao.deleteSavedJob(job.id)
         } else {
+            supabaseClient.upsertSavedJob(job).getOrThrow()
             dao.upsertSavedJob(
                 SavedJobEntity(
                     jobId = job.id,
@@ -186,9 +356,12 @@ class CareerHubRepository(
         filters: SearchFilters,
         alertsEnabled: Boolean,
         frequency: String
-    ): Long {
-        return dao.insertSavedSearch(
+    ): Result<Long> = runCatching {
+        requireAuthenticatedSession()
+        val remoteId = supabaseClient.insertSavedSearch(name, filters, alertsEnabled, frequency).getOrThrow()
+        dao.insertSavedSearch(
             SavedSearchEntity(
+                id = remoteId,
                 name = name,
                 filtersJson = json.encodeToString(filters),
                 alertsEnabled = alertsEnabled,
@@ -197,7 +370,9 @@ class CareerHubRepository(
         )
     }
 
-    suspend fun updateSearchAlerts(item: SavedSearchItem, enabled: Boolean, frequency: String) {
+    suspend fun updateSearchAlerts(item: SavedSearchItem, enabled: Boolean, frequency: String): Result<Unit> = runCatching {
+        requireAuthenticatedSession()
+        supabaseClient.updateSearchAlerts(item.id, enabled, frequency).getOrThrow()
         dao.updateSavedSearch(
             SavedSearchEntity(
                 id = item.id,
@@ -210,7 +385,11 @@ class CareerHubRepository(
         )
     }
 
-    suspend fun deleteSavedSearch(id: Long) = dao.deleteSavedSearch(id)
+    suspend fun deleteSavedSearch(id: Long): Result<Unit> = runCatching {
+        requireAuthenticatedSession()
+        supabaseClient.deleteSavedSearch(id).getOrThrow()
+        dao.deleteSavedSearch(id)
+    }
 
     suspend fun evaluateSavedSearchAlerts(
         liveJobs: List<Job>,
@@ -218,81 +397,135 @@ class CareerHubRepository(
         profile: CandidateProfile,
         feedbackMap: Map<String, JobFeedbackType>
     ) {
+        if (supabaseClient.currentSession() == null) return
         val activeJobs = liveJobs.filter { it.freshnessStatus == JobFreshnessStatus.ACTIVE_CONFIRMED }
         if (activeJobs.isEmpty()) return
         savedSearches.filter { it.alertsEnabled }.forEach { search ->
             val matches = MatchingEngine.filterAndSort(activeJobs, search.filters, profile, feedbackMap)
             if (matches.isNotEmpty()) {
+                val title = "Alerta: ${search.name}"
+                val subtitle = "${matches.size} vaga(s) ativa(s) confirmada(s) nos ultimos 7 dias."
+                supabaseClient.insertNotification("SAVED_SEARCH", search.id.toString(), title, subtitle)
                 dao.insertNotification(
                     AppNotificationEntity(
                         type = "SAVED_SEARCH",
                         referenceId = search.id.toString(),
-                        title = "Alerta: ${search.name}",
-                        subtitle = "${matches.size} vaga(s) ativa(s) confirmada(s) nos ultimos 7 dias."
+                        title = title,
+                        subtitle = subtitle
                     )
                 )
             }
         }
     }
 
-    suspend fun upsertApplication(item: JobApplicationItem): Long {
-        val id = dao.upsertApplication(item.copy(updatedAtMillis = System.currentTimeMillis()).toEntity())
-        if (item.status == ApplicationStatus.ENTREVISTA && item.interviewReminderEnabled && item.interviewDateTime.isNotBlank()) {
+    suspend fun upsertApplication(item: JobApplicationItem): Result<Long> = runCatching {
+        requireAuthenticatedSession()
+        val updated = item.copy(updatedAtMillis = System.currentTimeMillis())
+        val remoteId = supabaseClient.upsertApplication(updated).getOrThrow()
+        val savedId = dao.upsertApplication(updated.copy(id = remoteId).toEntity())
+        if (updated.status == ApplicationStatus.ENTREVISTA && updated.interviewReminderEnabled && updated.interviewDateTime.isNotBlank()) {
+            val title = "Lembrete de entrevista: ${updated.company}"
+            val subtitle = "${updated.jobTitle} • ${updated.interviewDateTime} (${updated.interviewTimezone.ifBlank { "fuso local" }})"
+            supabaseClient.insertNotification("INTERVIEW_REMINDER", remoteId.toString(), title, subtitle)
             dao.insertNotification(
                 AppNotificationEntity(
                     type = "INTERVIEW_REMINDER",
-                    referenceId = id.toString(),
-                    title = "Lembrete de entrevista: ${item.company}",
-                    subtitle = "${item.jobTitle} • ${item.interviewDateTime} (${item.interviewTimezone.ifBlank { "fuso local" }})"
+                    referenceId = remoteId.toString(),
+                    title = title,
+                    subtitle = subtitle
                 )
             )
         }
-        return id
+        savedId
     }
 
-    suspend fun deleteApplication(id: Long) = dao.deleteApplication(id)
+    suspend fun deleteApplication(id: Long): Result<Unit> = runCatching {
+        requireAuthenticatedSession()
+        supabaseClient.deleteApplication(id).getOrThrow()
+        dao.deleteApplication(id)
+    }
 
-    suspend fun insertResumeDocument(
+    suspend fun uploadAndInsertResumeDocument(
         fileName: String,
         format: String,
+        mimeType: String,
+        fileSizeBytes: Long,
+        rawBytes: ByteArray?,
         extractedText: String,
         state: ResumeProcessingState,
-        errorDetail: String = ""
-    ): Long {
-        return dao.insertResumeDocument(
+        errorDetail: String = "",
+        consentGranted: Boolean = false
+    ): Result<Long> = runCatching {
+        requireAuthenticatedSession()
+        var storagePath = ""
+        if (rawBytes != null && mimeType.isNotBlank() && state != ResumeProcessingState.INVALID_FORMAT) {
+            storagePath = supabaseClient.uploadResumeToPrivateBucket(fileName, mimeType, rawBytes).getOrThrow()
+        }
+        val remoteId = supabaseClient.insertResumeDocument(
+            fileName = fileName,
+            format = format,
+            storagePath = storagePath,
+            fileSizeBytes = fileSizeBytes,
+            extractedText = extractedText,
+            state = state,
+            errorDetail = errorDetail,
+            consentGranted = consentGranted
+        ).getOrThrow()
+        dao.insertResumeDocument(
             ResumeDocumentEntity(
+                id = remoteId,
                 fileName = fileName,
                 format = format,
+                storagePath = storagePath,
+                fileSizeBytes = fileSizeBytes,
                 extractedText = extractedText,
                 processingState = state.name,
-                errorDetail = errorDetail
+                errorDetail = errorDetail,
+                consentGranted = consentGranted
             )
         )
     }
 
-    suspend fun deleteResumeDocument(id: Long) = dao.deleteResumeDocument(id)
+    suspend fun getSignedResumeUrl(storagePath: String): Result<String> =
+        supabaseClient.createSignedResumeUrl(storagePath, expiresInSec = 120)
 
-    suspend fun upsertResumeVersion(version: ResumeVersionItem): Long {
-        return dao.upsertResumeVersion(
+    suspend fun deleteResumeDocument(item: ResumeDocumentItem): Result<Unit> = runCatching {
+        requireAuthenticatedSession()
+        supabaseClient.deleteResumeDocument(item.id, item.storagePath).getOrThrow()
+        dao.deleteResumeDocument(item.id)
+    }
+
+    suspend fun upsertResumeVersion(version: ResumeVersionItem): Result<Long> = runCatching {
+        requireAuthenticatedSession()
+        val updated = version.copy(updatedAtMillis = System.currentTimeMillis())
+        val remoteId = supabaseClient.upsertResumeVersion(updated).getOrThrow()
+        dao.upsertResumeVersion(
             ResumeVersionEntity(
-                id = version.id,
-                sourceDocumentId = version.sourceDocumentId,
-                title = version.title,
-                language = version.language.code,
-                targetJobId = version.targetJobId,
-                targetJobTitle = version.targetJobTitle,
-                sectionsJson = json.encodeToString(version.sections),
-                lastExportFormat = version.lastExportFormat,
-                updatedAtMillis = System.currentTimeMillis()
+                id = remoteId,
+                sourceDocumentId = updated.sourceDocumentId,
+                title = updated.title,
+                language = updated.language.code,
+                targetJobId = updated.targetJobId,
+                targetJobTitle = updated.targetJobTitle,
+                sectionsJson = json.encodeToString(updated.sections),
+                lastExportFormat = updated.lastExportFormat,
+                updatedAtMillis = updated.updatedAtMillis
             )
         )
     }
 
-    suspend fun deleteResumeVersion(id: Long) = dao.deleteResumeVersion(id)
+    suspend fun deleteResumeVersion(id: Long): Result<Unit> = runCatching {
+        requireAuthenticatedSession()
+        supabaseClient.deleteResumeVersion(id).getOrThrow()
+        dao.deleteResumeVersion(id)
+    }
 
-    suspend fun saveInterviewSession(session: InterviewPracticeSessionItem): Long {
-        return dao.insertInterviewSession(
+    suspend fun saveInterviewSession(session: InterviewPracticeSessionItem): Result<Long> = runCatching {
+        requireAuthenticatedSession()
+        val remoteId = supabaseClient.insertInterviewSession(session).getOrThrow()
+        dao.insertInterviewSession(
             InterviewSessionEntity(
+                id = remoteId,
                 jobId = session.jobId,
                 jobTitle = session.jobTitle,
                 company = session.company,
@@ -304,22 +537,50 @@ class CareerHubRepository(
         )
     }
 
-    suspend fun deleteInterviewSession(id: Long) = dao.deleteInterviewSession(id)
+    suspend fun deleteInterviewSession(id: Long): Result<Unit> = runCatching {
+        requireAuthenticatedSession()
+        supabaseClient.deleteInterviewSession(id).getOrThrow()
+        dao.deleteInterviewSession(id)
+    }
 
-    suspend fun markNotificationRead(id: Long) = dao.markNotificationRead(id)
+    suspend fun markNotificationRead(id: Long) {
+        if (supabaseClient.currentSession() != null) {
+            supabaseClient.markNotificationRead(id)
+        }
+        dao.markNotificationRead(id)
+    }
 
-    suspend fun markAllNotificationsRead() = dao.markAllNotificationsRead()
+    suspend fun markAllNotificationsRead() {
+        if (supabaseClient.currentSession() != null) {
+            supabaseClient.markAllNotificationsRead()
+        }
+        dao.markAllNotificationsRead()
+    }
 
-    suspend fun submitJobFeedback(jobId: String, type: JobFeedbackType) {
+    suspend fun submitJobFeedback(jobId: String, type: JobFeedbackType): Result<Unit> = runCatching {
+        requireAuthenticatedSession()
+        supabaseClient.upsertJobFeedback(jobId, type).getOrThrow()
         dao.upsertJobFeedback(JobFeedbackEntity(jobId = jobId, feedbackType = type.name))
     }
 
-    suspend fun exportLocalDataSnapshot(): String {
-        val profile = dao.getProfileOnce()?.toDomain() ?: CandidateProfile()
-        return json.encodeToString(profile)
+    suspend fun exportAccountDataJson(): Result<String> {
+        return if (supabaseClient.currentSession() != null) {
+            supabaseClient.exportAccountDataJson()
+        } else {
+            val profile = dao.getProfileOnce()?.toDomain() ?: CandidateProfile()
+            Result.success(json.encodeToString(profile))
+        }
     }
 
-    suspend fun deleteAllUserData() {
+    suspend fun deleteAllUserData(): Result<Unit> = runCatching {
+        val docs = resumeDocumentsFlow.first()
+        if (supabaseClient.currentSession() != null) {
+            supabaseClient.deleteAccountData(docs.map { it.storagePath }).getOrThrow()
+        }
+        clearLocalTablesOnly()
+    }
+
+    suspend fun clearLocalTablesOnly() {
         dao.deleteProfile()
         dao.deleteAllSavedJobs()
         dao.deleteAllSavedSearches()

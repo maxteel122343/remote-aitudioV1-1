@@ -1,9 +1,25 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ksp)
 }
+
+fun loadPublicEnvValue(key: String): String {
+    val envFile = rootProject.file(".env")
+    if (envFile.exists()) {
+        val props = Properties()
+        envFile.inputStream().use { props.load(it) }
+        val fileVal = props.getProperty(key)?.trim()?.trim('"')
+        if (!fileVal.isNullOrBlank()) return fileVal
+    }
+    return System.getenv(key)?.trim()?.trim('"').orEmpty()
+}
+
+fun escapeForBuildConfig(value: String): String =
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
 android {
     namespace = "com.example"
@@ -17,6 +33,12 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // Only public client config is injected into BuildConfig; NEVER private server secrets
+        // (CLOUDFLARE_API_TOKEN and SUPABASE_SERVICE_ROLE_KEY stay strictly server-side).
+        buildConfigField("String", "SUPABASE_URL", escapeForBuildConfig(loadPublicEnvValue("SUPABASE_URL")))
+        buildConfigField("String", "SUPABASE_ANON_KEY", escapeForBuildConfig(loadPublicEnvValue("SUPABASE_ANON_KEY")))
+        buildConfigField("String", "AI_ENDPOINT_URL", escapeForBuildConfig(loadPublicEnvValue("AI_ENDPOINT_URL")))
     }
 
     signingConfigs {
@@ -51,6 +73,12 @@ android {
         compose = true
         buildConfig = true
     }
+
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+        }
+    }
 }
 
 dependencies {
@@ -71,7 +99,15 @@ dependencies {
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
     ksp(libs.androidx.room.compiler)
-    // implementation(libs.androidx.datastore.preferences)
+    implementation(libs.androidx.datastore.preferences)
     // implementation(libs.coil.compose)
     debugImplementation(libs.androidx.ui.tooling)
+    debugImplementation(libs.androidx.ui.test.manifest)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.test.core)
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.org.json)
+    testImplementation(libs.androidx.ui.test.junit4)
 }

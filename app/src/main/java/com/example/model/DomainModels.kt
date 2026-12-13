@@ -78,6 +78,7 @@ data class Job(
     val additionalSources: List<String> = emptyList(),
     val publishedAtMillis: Long? = null,
     val verifiedAtMillis: Long? = null,
+    val officialOpenConfirmed: Boolean = false,
     val freshnessStatus: JobFreshnessStatus = JobFreshnessStatus.UNCONFIRMED,
     val dedupKey: String = ""
 )
@@ -221,9 +222,12 @@ data class ResumeDocumentItem(
     val id: Long = 0L,
     val fileName: String,
     val format: String,
+    val storagePath: String = "",
+    val fileSizeBytes: Long = 0L,
     val extractedText: String,
     val processingState: ResumeProcessingState,
     val errorDetail: String = "",
+    val consentGranted: Boolean = false,
     val createdAtMillis: Long
 )
 

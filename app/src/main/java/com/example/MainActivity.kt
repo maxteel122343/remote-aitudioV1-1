@@ -50,17 +50,20 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
-import com.example.data.ai.PlaceholderAiRepository
+import com.example.data.ai.WorkersAiRepository
 import com.example.data.local.CareerHubDatabase
 import com.example.data.network.AssetsCatalogRepository
 import com.example.data.network.LiveJobsService
 import com.example.data.repository.CareerHubRepository
 import com.example.data.resume.ResumeFileManager
+import com.example.data.supabase.SupabaseClient
 import com.example.model.ApplicationStatus
 import com.example.model.ResumeVersionItem
 import com.example.model.SearchFilters
 import com.example.model.UiState
+import com.example.ui.components.AuthModalDialog
 import com.example.ui.components.ReturnFromExternalApplyDialog
+import com.example.ui.components.SyncConflictDialog
 import com.example.ui.navigation.ApplicationReflectionRoute
 import com.example.ui.navigation.AssistenteRoute
 import com.example.ui.navigation.BuscarRoute
@@ -104,16 +107,19 @@ private data class TopLevelNavItem(
 
 class MainActivity : ComponentActivity() {
 
+    private val supabaseClient by lazy { SupabaseClient(applicationContext) }
+
     private val appRepository by lazy {
         val db = CareerHubDatabase.getInstance(applicationContext)
         CareerHubRepository(
             dao = db.careerHubDao(),
             assetsCatalog = AssetsCatalogRepository(applicationContext),
-            liveJobsService = LiveJobsService()
+            liveJobsService = LiveJobsService(),
+            supabaseClient = supabaseClient
         )
     }
 
-    private val aiRepository by lazy { PlaceholderAiRepository() }
+    private val aiRepository by lazy { WorkersAiRepository() }
     private val resumeFileManager by lazy { ResumeFileManager(applicationContext) }
 
     private val careerViewModel: CareerHubViewModel by viewModels {
@@ -156,6 +162,12 @@ private fun CareerHubRoot(
     val currentDestination = backStackEntry?.destination
     val snackbarHostState = remember { SnackbarHostState() }
 
+    val authSession by careerViewModel.authSession.collectAsStateWithLifecycle()
+    val showAuthSheet by careerViewModel.showAuthSheet.collectAsStateWithLifecycle()
+    val authLoading by careerViewModel.authLoading.collectAsStateWithLifecycle()
+    val authMessage by careerViewModel.authMessage.collectAsStateWithLifecycle()
+    val pendingSyncConflict by careerViewModel.pendingSyncConflict.collectAsStateWithLifecycle()
+
     val profile by careerViewModel.profile.collectAsStateWithLifecycle()
     val liveJobsState by careerViewModel.liveJobsState.collectAsStateWithLifecycle()
     val searchResults by careerViewModel.searchResults.collectAsStateWithLifecycle()
@@ -180,8 +192,13 @@ private fun CareerHubRoot(
     val uploadMessage by assistantViewModel.uploadMessage.collectAsStateWithLifecycle()
     val lastImportedDocId by assistantViewModel.lastImportedDocId.collectAsStateWithLifecycle()
     val resumeSuggestions by assistantViewModel.resumeSuggestions.collectAsStateWithLifecycle()
+    val isSuggestionsLoading by assistantViewModel.isSuggestionsLoading.collectAsStateWithLifecycle()
+    val suggestionsError by assistantViewModel.suggestionsError.collectAsStateWithLifecycle()
     val reflectionResult by assistantViewModel.reflectionResult.collectAsStateWithLifecycle()
     val isReflectionLoading by assistantViewModel.isReflectionLoading.collectAsStateWithLifecycle()
+    val reflectionError by assistantViewModel.reflectionError.collectAsStateWithLifecycle()
+    val authRequiredEvent by assistantViewModel.authRequiredEvent.collectAsStateWithLifecycle()
+    val actionErrorMessage by assistantViewModel.actionErrorMessage.collectAsStateWithLifecycle()
 
     val availableJobs = (liveJobsState as? UiState.Success)?.data ?: emptyList()
 
@@ -189,6 +206,20 @@ private fun CareerHubRoot(
         statusBannerMessage?.let { msg ->
             snackbarHostState.showSnackbar(msg)
             careerViewModel.clearStatusBanner()
+        }
+    }
+
+    LaunchedEffect(authRequiredEvent) {
+        if (authRequiredEvent) {
+            careerViewModel.openAuthSheet()
+            assistantViewModel.consumeAuthRequiredEvent()
+        }
+    }
+
+    LaunchedEffect(actionErrorMessage) {
+        actionErrorMessage?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            assistantViewModel.clearActionError()
         }
     }
 
@@ -212,7 +243,7 @@ private fun CareerHubRoot(
             ),
             TopLevelNavItem(
                 route = CandidaturasRoute,
-                label = "Vagas",
+                label = "Candidaturas",
                 selectedIcon = Icons.Filled.Work,
                 unselectedIcon = Icons.Outlined.WorkOutline,
                 testTag = "nav_candidaturas",
@@ -371,7 +402,7 @@ private fun CareerHubRoot(
                     AssistenteScreen(
                         messages = chatMessages,
                         isLoading = isChatLoading,
-                        firebaseNotice = assistantViewModel.firebaseNoticeText,
+                        aiNotice = assistantViewModel.aiStatusNotice,
                         profile = profile,
                         availableJobs = availableJobs,
                         onGrantAiConsent = { granted ->
@@ -394,6 +425,14 @@ private fun CareerHubRoot(
                 composable<PerfilRoute> {
                     PerfilScreen(
                         profile = profile,
+                        authSession = authSession,
+                        isSupabaseConfigured = careerViewModel.isSupabaseConfigured,
+                        onOpenAuth = { careerViewModel.openAuthSheet() },
+                        onSignOut = {
+                            assistantViewModel.clearChatHistory()
+                            assistantViewModel.resetInterviewPractice()
+                            careerViewModel.signOut()
+                        },
                         onSaveProfile = { updated -> careerViewModel.saveProfile(updated) },
                         onOpenOnboarding = { navController.navigate(OnboardingRoute) },
                         onOpenResumeHub = { navController.navigate(ResumeHubRoute) },
@@ -460,14 +499,17 @@ private fun CareerHubRoot(
                         availableJobs = availableJobs,
                         savedSessions = savedInterviewSessions,
                         profile = profile,
-                        firebaseNotice = assistantViewModel.firebaseNoticeText,
+                        aiNotice = assistantViewModel.aiStatusNotice,
+                        onGrantAiConsent = { granted ->
+                            careerViewModel.saveProfile(profile.copy(aiConsentGranted = granted))
+                        },
                         onBack = { navController.popBackStack() },
                         onStartPractice = { job, mode ->
                             assistantViewModel.startInterviewPractice(job, profile, mode)
                         },
                         onSubmitAnswer = { ans -> assistantViewModel.submitInterviewAnswer(ans, profile) },
                         onSkipQuestion = { assistantViewModel.skipInterviewQuestion(profile) },
-                        onFinishPractice = { assistantViewModel.finishInterviewPractice() },
+                        onFinishPractice = { assistantViewModel.finishInterviewPractice(profile.aiConsentGranted) },
                         onSaveSession = { assistantViewModel.saveCompletedInterviewSession() },
                         onResetPractice = { assistantViewModel.resetInterviewPractice() },
                         onDeleteSavedSession = { id -> assistantViewModel.deleteInterviewSession(id) }
@@ -482,7 +524,7 @@ private fun CareerHubRoot(
                         uploadMessage = uploadMessage,
                         lastImportedDocId = lastImportedDocId,
                         onBack = { navController.popBackStack() },
-                        onImportUri = { uri -> assistantViewModel.importResumeUri(uri) },
+                        onImportUri = { uri -> assistantViewModel.importResumeUri(uri, profile.aiConsentGranted) },
                         onOpenReview = { docId -> navController.navigate(ResumeReviewRoute(docId)) },
                         onCreateFromProfile = {
                             navController.navigate(ResumeEditorRoute(versionId = null, targetJobId = null))
@@ -490,7 +532,8 @@ private fun CareerHubRoot(
                         onOpenEditor = { verId ->
                             navController.navigate(ResumeEditorRoute(versionId = verId, targetJobId = null))
                         },
-                        onDeleteDocument = { id -> assistantViewModel.deleteResumeDocument(id) },
+                        onOpenSignedOriginal = { path -> assistantViewModel.getSignedResumeUrl(path) },
+                        onDeleteDocument = { doc -> assistantViewModel.deleteResumeDocument(doc) },
                         onDeleteVersion = { id -> assistantViewModel.deleteResumeVersion(id) },
                         onClearUploadStatus = { assistantViewModel.clearUploadStatus() }
                     )
@@ -538,7 +581,12 @@ private fun CareerHubRoot(
                         targetJob = targetJob,
                         profile = profile,
                         suggestions = resumeSuggestions,
-                        firebaseNotice = assistantViewModel.firebaseNoticeText,
+                        isSuggestionsLoading = isSuggestionsLoading,
+                        suggestionsError = suggestionsError,
+                        aiNotice = assistantViewModel.aiStatusNotice,
+                        onGrantAiConsent = { granted ->
+                            careerViewModel.saveProfile(profile.copy(aiConsentGranted = granted))
+                        },
                         onBack = { navController.popBackStack() },
                         onRequestSuggestions = { sec, job, lang ->
                             assistantViewModel.requestResumeSuggestions(sec, job, profile, lang)
@@ -562,7 +610,12 @@ private fun CareerHubRoot(
                         application = app,
                         reflection = reflectionResult,
                         isLoading = isReflectionLoading,
-                        firebaseNotice = assistantViewModel.firebaseNoticeText,
+                        errorMessage = reflectionError,
+                        aiConsentGranted = profile.aiConsentGranted,
+                        aiNotice = assistantViewModel.aiStatusNotice,
+                        onGrantAiConsent = { granted ->
+                            careerViewModel.saveProfile(profile.copy(aiConsentGranted = granted))
+                        },
                         onBack = { navController.popBackStack() },
                         onSaveFeedbackAndGenerate = { updatedApp ->
                             careerViewModel.updateApplication(updatedApp)
@@ -594,17 +647,19 @@ private fun CareerHubRoot(
                         initialProfile = profile,
                         onBack = { navController.popBackStack() },
                         onConfirmAndGenerateSearch = { updatedProfile ->
-                            careerViewModel.saveProfile(updatedProfile)
                             careerViewModel.applyFilterPreset(
                                 SearchFilters(
                                     query = updatedProfile.targetRole,
                                     eligibleCountry = updatedProfile.residenceCountry,
                                     workMode = updatedProfile.workModes.firstOrNull().orEmpty(),
+                                    contractType = updatedProfile.contractTypes.firstOrNull().orEmpty(),
                                     seniority = if (updatedProfile.seniority == "A definir") "" else updatedProfile.seniority,
                                     technology = updatedProfile.skills.firstOrNull().orEmpty(),
-                                    language = updatedProfile.languages.firstOrNull().orEmpty()
+                                    language = updatedProfile.languages.firstOrNull().orEmpty(),
+                                    timezone = updatedProfile.timezonePreference
                                 )
                             )
+                            careerViewModel.saveProfile(updatedProfile)
                             navController.navigate(BuscarRoute) {
                                 popUpTo<OnboardingRoute> { inclusive = true }
                             }
@@ -627,6 +682,26 @@ private fun CareerHubRoot(
             onDismiss = {
                 careerViewModel.dismissExternalApplyPrompt()
             }
+        )
+    }
+
+    if (showAuthSheet) {
+        AuthModalDialog(
+            isSupabaseConfigured = careerViewModel.isSupabaseConfigured,
+            isLoading = authLoading,
+            statusMessage = authMessage,
+            onSignIn = { email, pwd -> careerViewModel.signIn(email, pwd) },
+            onSignUp = { email, pwd -> careerViewModel.signUp(email, pwd) },
+            onResetPassword = { email -> careerViewModel.sendPasswordReset(email) },
+            onDismiss = { careerViewModel.dismissAuthSheet() }
+        )
+    }
+
+    if (pendingSyncConflict) {
+        SyncConflictDialog(
+            onPushLocalToCloud = { careerViewModel.resolveSyncConflict(true) },
+            onUseCloudOnly = { careerViewModel.resolveSyncConflict(false) },
+            onCancelAndPreserveLocal = { careerViewModel.resolveSyncConflict(null) }
         )
     }
 }

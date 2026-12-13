@@ -53,8 +53,9 @@ import com.example.model.ResumeLanguage
 import com.example.model.ResumeProcessingState
 import com.example.model.ResumeSections
 import com.example.model.ResumeVersionItem
+import com.example.ui.components.AiServiceNoticeBanner
 import com.example.ui.components.CareerHubCard
-import com.example.ui.components.FirebaseAiNoticeBanner
+import com.example.ui.components.openExternalBrowser
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -70,10 +71,14 @@ fun ResumeHubScreen(
     onOpenReview: (Long) -> Unit,
     onCreateFromProfile: () -> Unit,
     onOpenEditor: (Long) -> Unit,
-    onDeleteDocument: (Long) -> Unit,
+    onOpenSignedOriginal: suspend (String) -> Result<String>,
+    onDeleteDocument: (ResumeDocumentItem) -> Unit,
     onDeleteVersion: (Long) -> Unit,
     onClearUploadStatus: () -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var signedUrlError by remember { mutableStateOf<String?>(null) }
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -197,6 +202,11 @@ fun ResumeHubScreen(
 
             if (documents.isNotEmpty()) {
                 item { Text("Arquivos enviados (${documents.size})", style = MaterialTheme.typography.titleMedium) }
+                signedUrlError?.let { err ->
+                    item {
+                        Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
                 items(documents, key = { "doc_${it.id}" }) { doc ->
                     CareerHubCard {
                         Row(
@@ -211,12 +221,27 @@ fun ResumeHubScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                            IconButton(onClick = { onDeleteDocument(doc.id) }) {
+                            IconButton(onClick = { onDeleteDocument(doc) }) {
                                 Icon(Icons.Filled.Delete, contentDescription = "Excluir arquivo")
                             }
                         }
-                        TextButton(onClick = { onOpenReview(doc.id) }) {
-                            Text("Revisar texto extraido")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = { onOpenReview(doc.id) }) {
+                                Text("Revisar texto extraido")
+                            }
+                            if (doc.storagePath.isNotBlank()) {
+                                TextButton(onClick = {
+                                    signedUrlError = null
+                                    scope.launch {
+                                        onOpenSignedOriginal(doc.storagePath).fold(
+                                            onSuccess = { url -> openExternalBrowser(context, url) },
+                                            onFailure = { e -> signedUrlError = e.localizedMessage ?: "Falha ao gerar URL assinada." }
+                                        )
+                                    }
+                                }) {
+                                    Text("Abrir original (link privado)")
+                                }
+                            }
                         }
                     }
                 }
@@ -314,7 +339,10 @@ fun ResumeEditorScreen(
     targetJob: Job?,
     profile: CandidateProfile,
     suggestions: List<AiResumeSuggestion>,
-    firebaseNotice: String,
+    isSuggestionsLoading: Boolean,
+    suggestionsError: String?,
+    aiNotice: String,
+    onGrantAiConsent: (Boolean) -> Unit,
     onBack: () -> Unit,
     onRequestSuggestions: (ResumeSections, Job?, ResumeLanguage) -> Unit,
     onClearSuggestions: () -> Unit,
@@ -412,7 +440,7 @@ fun ResumeEditorScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item {
-                FirebaseAiNoticeBanner(text = firebaseNotice)
+                AiServiceNoticeBanner(text = aiNotice)
             }
 
             if (previewMode) {
@@ -457,14 +485,48 @@ fun ResumeEditorScreen(
                 }
 
                 item {
-                    Button(
-                        onClick = { onRequestSuggestions(sections, targetJob, language) },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            if (targetJob != null) "Gerar sugestoes de rascunho para ${targetJob.title}"
-                            else "Gerar sugestoes de revisao (rascunho)"
-                        )
+                    if (!profile.aiConsentGranted) {
+                        CareerHubCard {
+                            Text("Consentimento para sugestoes de curriculo com IA", style = MaterialTheme.typography.titleMedium)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "Para enviar seu curriculo em rascunho ao Workers AI e gerar sugestoes de melhoria sem inventar fatos, autorize o processamento contextual.",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Button(onClick = { onGrantAiConsent(true) }) {
+                                Text("Autorizar sugestoes com IA")
+                            }
+                        }
+                    } else {
+                        Button(
+                            onClick = { onRequestSuggestions(sections, targetJob, language) },
+                            enabled = !isSuggestionsLoading,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                if (targetJob != null) "Gerar sugestoes de rascunho para ${targetJob.title}"
+                                else "Gerar sugestoes de revisao (rascunho)"
+                            )
+                        }
+                    }
+                }
+
+                if (isSuggestionsLoading) {
+                    item {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CircularProgressIndicator()
+                            Text("Gerando sugestoes no Workers AI...")
+                        }
+                    }
+                }
+
+                suggestionsError?.let { err ->
+                    item {
+                        CareerHubCard(containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)) {
+                            Text("Falha ao gerar sugestoes", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
+                            Text(err, style = MaterialTheme.typography.bodyMedium)
+                        }
                     }
                 }
 

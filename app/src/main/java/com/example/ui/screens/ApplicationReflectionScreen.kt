@@ -33,8 +33,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.example.data.ai.AiReflectionResponse
 import com.example.model.JobApplicationItem
+import com.example.ui.components.AiServiceNoticeBanner
 import com.example.ui.components.CareerHubCard
-import com.example.ui.components.FirebaseAiNoticeBanner
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -42,7 +42,10 @@ fun ApplicationReflectionScreen(
     application: JobApplicationItem?,
     reflection: AiReflectionResponse?,
     isLoading: Boolean,
-    firebaseNotice: String,
+    errorMessage: String?,
+    aiConsentGranted: Boolean,
+    aiNotice: String,
+    onGrantAiConsent: (Boolean) -> Unit,
     onBack: () -> Unit,
     onSaveFeedbackAndGenerate: (JobApplicationItem) -> Unit,
     onSaveNextAction: (JobApplicationItem, String) -> Unit
@@ -92,7 +95,24 @@ fun ApplicationReflectionScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item {
-                FirebaseAiNoticeBanner(text = firebaseNotice)
+                AiServiceNoticeBanner(text = aiNotice)
+            }
+
+            if (!aiConsentGranted) {
+                item {
+                    CareerHubCard {
+                        Text("Consentimento para enviar reflexao a IA", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Sua reflexao e privada. Autorize o envio contextual dos campos abaixo antes de gerar sugestoes de proximos passos com IA.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Button(onClick = { onGrantAiConsent(true) }) {
+                            Text("Autorizar analise de reflexao")
+                        }
+                    }
+                }
             }
 
             item {
@@ -132,7 +152,7 @@ fun ApplicationReflectionScreen(
                                 )
                             )
                         },
-                        enabled = !isLoading,
+                        enabled = !isLoading && aiConsentGranted,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Gerar proximos passos praticos")
@@ -142,6 +162,16 @@ fun ApplicationReflectionScreen(
 
             if (isLoading) {
                 item { CircularProgressIndicator() }
+            }
+
+            errorMessage?.let { err ->
+                item {
+                    CareerHubCard(containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)) {
+                        Text("Falha ao gerar reflexao", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
+                        Spacer(Modifier.height(4.dp))
+                        Text(err, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
             }
 
             reflection?.let { res ->

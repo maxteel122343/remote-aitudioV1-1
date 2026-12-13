@@ -27,6 +27,9 @@ import java.util.zip.ZipOutputStream
 data class ExtractedResumeFile(
     val fileName: String,
     val format: String,
+    val mimeType: String = "",
+    val fileSizeBytes: Long = 0L,
+    val rawBytes: ByteArray? = null,
     val state: ResumeProcessingState,
     val extractedText: String,
     val errorDetail: String = ""
@@ -44,6 +47,7 @@ class ResumeFileManager(private val context: Context) {
             return@withContext ExtractedResumeFile(
                 fileName = fileName,
                 format = "",
+                fileSizeBytes = size,
                 state = ResumeProcessingState.INVALID_FORMAT,
                 extractedText = "",
                 errorDetail = "O arquivo excede o limite de 10 MB."
@@ -58,17 +62,21 @@ class ResumeFileManager(private val context: Context) {
             return@withContext ExtractedResumeFile(
                 fileName = fileName,
                 format = "desconhecido",
+                fileSizeBytes = size,
                 state = ResumeProcessingState.INVALID_FORMAT,
                 extractedText = "",
                 errorDetail = "Formato nao suportado. Envie um arquivo PDF ou DOCX, ou cole o texto manualmente."
             )
         }
 
+        val canonicalMime = if (isPdf) "application/pdf" else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
         val bytes = try {
             context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                 ?: return@withContext ExtractedResumeFile(
                     fileName = fileName,
                     format = if (isPdf) "PDF" else "DOCX",
+                    mimeType = canonicalMime,
                     state = ResumeProcessingState.RECOVERABLE_ERROR,
                     extractedText = "",
                     errorDetail = "Nao foi possivel ler o arquivo selecionado."
@@ -77,9 +85,22 @@ class ResumeFileManager(private val context: Context) {
             return@withContext ExtractedResumeFile(
                 fileName = fileName,
                 format = if (isPdf) "PDF" else "DOCX",
+                mimeType = canonicalMime,
                 state = ResumeProcessingState.RECOVERABLE_ERROR,
                 extractedText = "",
                 errorDetail = e.localizedMessage ?: "Falha ao abrir arquivo."
+            )
+        }
+
+        if (bytes.size.toLong() > MAX_FILE_BYTES) {
+            return@withContext ExtractedResumeFile(
+                fileName = fileName,
+                format = if (isPdf) "PDF" else "DOCX",
+                mimeType = canonicalMime,
+                fileSizeBytes = bytes.size.toLong(),
+                state = ResumeProcessingState.INVALID_FORMAT,
+                extractedText = "",
+                errorDetail = "O arquivo excede o limite de 10 MB."
             )
         }
 
@@ -89,6 +110,9 @@ class ResumeFileManager(private val context: Context) {
                 ExtractedResumeFile(
                     fileName = fileName,
                     format = "DOCX",
+                    mimeType = canonicalMime,
+                    fileSizeBytes = bytes.size.toLong(),
+                    rawBytes = bytes,
                     state = ResumeProcessingState.NO_EXTRACTABLE_TEXT,
                     extractedText = "",
                     errorDetail = "Nenhum texto extraivel encontrado no DOCX. Voce pode enviar outro arquivo ou colar o texto manualmente."
@@ -97,6 +121,9 @@ class ResumeFileManager(private val context: Context) {
                 ExtractedResumeFile(
                     fileName = fileName,
                     format = "DOCX",
+                    mimeType = canonicalMime,
+                    fileSizeBytes = bytes.size.toLong(),
+                    rawBytes = bytes,
                     state = ResumeProcessingState.NEEDS_REVIEW,
                     extractedText = text
                 )
@@ -107,6 +134,9 @@ class ResumeFileManager(private val context: Context) {
                 ExtractedResumeFile(
                     fileName = fileName,
                     format = "PDF",
+                    mimeType = canonicalMime,
+                    fileSizeBytes = bytes.size.toLong(),
+                    rawBytes = bytes,
                     state = ResumeProcessingState.NO_EXTRACTABLE_TEXT,
                     extractedText = "",
                     errorDetail = "Este PDF parece escaneado ou nao possui texto extraivel (OCR nao incluido na V1). Envie um PDF textual/DOCX ou cole o texto manualmente."
@@ -115,6 +145,9 @@ class ResumeFileManager(private val context: Context) {
                 ExtractedResumeFile(
                     fileName = fileName,
                     format = "PDF",
+                    mimeType = canonicalMime,
+                    fileSizeBytes = bytes.size.toLong(),
+                    rawBytes = bytes,
                     state = ResumeProcessingState.NEEDS_REVIEW,
                     extractedText = text
                 )
@@ -278,84 +311,62 @@ class ResumeFileManager(private val context: Context) {
     }
 
     private fun writePdfDocument(out: OutputStream, sections: ResumeSections) {
-        val doc = PdfDocument()
         val pageWidth = 595
         val pageHeight = 842
-        val margin = 48f
-        val maxWidth = pageWidth - margin * 2
+        val margin = 48
+        val maxCharsPerLine = 84
 
-        val titlePaint = Paint().apply {
-            color = Color.parseColor("#0F172A")
-            textSize = 20f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            isAntiAlias = true
-        }
-        val subtitlePaint = Paint().apply {
-            color = Color.parseColor("#0F766E")
-            textSize = 12f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            isAntiAlias = true
-        }
-        val sectionHeaderPaint = Paint().apply {
-            color = Color.parseColor("#0F172A")
-            textSize = 13f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            isAntiAlias = true
-        }
-        val bodyPaint = Paint().apply {
-            color = Color.parseColor("#334155")
-            textSize = 10.5f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-            isAntiAlias = true
+        fun toWinAnsiSafe(text: String): String {
+            val normalized = java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFC)
+            return normalized
+                .replace("\\", "\\\\")
+                .replace("(", "\\(")
+                .replace(")", "\\)")
+                .map { ch -> if (ch.code in 32..255) ch else '?' }
+                .joinToString("")
         }
 
-        var pageNumber = 1
-        var page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create())
-        var canvas: Canvas = page.canvas
-        var y = margin + 12f
-
-        fun ensureSpace(needed: Float) {
-            if (y + needed > pageHeight - margin) {
-                doc.finishPage(page)
-                pageNumber++
-                page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create())
-                canvas = page.canvas
-                y = margin + 12f
-            }
-        }
-
-        fun drawWrapped(text: String, paint: Paint, lineHeight: Float) {
-            if (text.isBlank()) return
-            for (paragraph in text.lines()) {
-                val words = paragraph.split(Regex("\\s+"))
-                var currentLine = StringBuilder()
+        fun wrapText(text: String, maxChars: Int): List<String> {
+            val outLines = mutableListOf<String>()
+            for (rawLine in text.lines()) {
+                val words = rawLine.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+                if (words.isEmpty()) {
+                    outLines.add("")
+                    continue
+                }
+                var current = StringBuilder()
                 for (w in words) {
-                    val candidate = if (currentLine.isEmpty()) w else "$currentLine $w"
-                    if (paint.measureText(candidate) > maxWidth && currentLine.isNotEmpty()) {
-                        ensureSpace(lineHeight)
-                        canvas.drawText(currentLine.toString(), margin, y, paint)
-                        y += lineHeight
-                        currentLine = StringBuilder(w)
+                    if (current.isEmpty()) {
+                        current.append(w)
+                    } else if (current.length + 1 + w.length <= maxChars) {
+                        current.append(' ').append(w)
                     } else {
-                        currentLine = StringBuilder(candidate)
+                        outLines.add(current.toString())
+                        current = StringBuilder(w)
                     }
                 }
-                if (currentLine.isNotEmpty()) {
-                    ensureSpace(lineHeight)
-                    canvas.drawText(currentLine.toString(), margin, y, paint)
-                    y += lineHeight
-                }
+                if (current.isNotEmpty()) outLines.add(current.toString())
             }
+            return outLines
         }
 
-        drawWrapped(sections.fullName.ifBlank { "Curriculo" }, titlePaint, 24f)
+        data class PdfLine(val text: String, val font: String, val size: Int, val leading: Int)
+
+        val allLines = mutableListOf<PdfLine>()
+        wrapText(sections.fullName.ifBlank { "Curriculo" }, 52).forEach {
+            allLines.add(PdfLine(it, "F2", 18, 24))
+        }
         if (sections.headline.isNotBlank()) {
-            drawWrapped(sections.headline, subtitlePaint, 16f)
+            wrapText(sections.headline, 72).forEach {
+                allLines.add(PdfLine(it, "F2", 12, 16))
+            }
         }
         if (sections.contactInfo.isNotBlank()) {
-            drawWrapped(sections.contactInfo, bodyPaint, 15f)
+            wrapText(sections.contactInfo, maxCharsPerLine).forEach {
+                allLines.add(PdfLine(it, "F1", 10, 14))
+            }
         }
-        y += 10f
+        allLines.add(PdfLine("", "F1", 10, 10))
 
         val blocks = listOf(
             "RESUMO" to sections.summary,
@@ -366,17 +377,72 @@ class ResumeFileManager(private val context: Context) {
         )
         for ((header, body) in blocks) {
             if (body.isBlank()) continue
-            ensureSpace(34f)
-            y += 6f
-            canvas.drawText(header, margin, y, sectionHeaderPaint)
-            y += 16f
-            drawWrapped(body, bodyPaint, 15f)
-            y += 8f
+            allLines.add(PdfLine(header, "F2", 12, 18))
+            wrapText(body, maxCharsPerLine).forEach {
+                allLines.add(PdfLine(it, "F1", 10, 14))
+            }
+            allLines.add(PdfLine("", "F1", 10, 8))
         }
 
-        doc.finishPage(page)
-        doc.writeTo(out)
-        doc.close()
+        // Paginate
+        val pagesContent = mutableListOf<String>()
+        var currentStream = StringBuilder()
+        var y = pageHeight - margin - 12
+        for (line in allLines) {
+            if (y - line.leading < margin) {
+                pagesContent.add(currentStream.toString())
+                currentStream = StringBuilder()
+                y = pageHeight - margin - 12
+            }
+            if (line.text.isNotBlank()) {
+                currentStream.append("BT /${line.font} ${line.size} Tf $margin $y Td (${toWinAnsiSafe(line.text)}) Tj ET\n")
+            }
+            y -= line.leading
+        }
+        if (currentStream.isNotEmpty() || pagesContent.isEmpty()) {
+            pagesContent.add(currentStream.toString())
+        }
+
+        // Build PDF objects: 1=Catalog, 2=Pages, 3=Helvetica, 4=Helvetica-Bold, then pairs (Page, Content)
+        val objects = mutableListOf<String>()
+        val pageObjIds = mutableListOf<Int>()
+        val firstDynamicId = 5
+        pagesContent.forEachIndexed { idx, _ ->
+            pageObjIds.add(firstDynamicId + idx * 2)
+        }
+        objects.add("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        objects.add("2 0 obj\n<< /Type /Pages /Kids [${pageObjIds.joinToString(" ") { "$it 0 R" }}] /Count ${pageObjIds.size} >>\nendobj\n")
+        objects.add("3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n")
+        objects.add("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n")
+
+        pagesContent.forEachIndexed { idx, streamStr ->
+            val pageId = firstDynamicId + idx * 2
+            val contentId = pageId + 1
+            val streamBytes = streamStr.toByteArray(Charsets.ISO_8859_1)
+            objects.add(
+                "$pageId 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $pageWidth $pageHeight] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents $contentId 0 R >>\nendobj\n"
+            )
+            objects.add(
+                "$contentId 0 obj\n<< /Length ${streamBytes.size} >>\nstream\n$streamStr\nendstream\nendobj\n"
+            )
+        }
+
+        val baos = ByteArrayOutputStream()
+        fun writeAscii(s: String) = baos.write(s.toByteArray(Charsets.ISO_8859_1))
+        writeAscii("%PDF-1.4\n")
+        val offsets = mutableListOf<Int>()
+        for (obj in objects) {
+            offsets.add(baos.size())
+            writeAscii(obj)
+        }
+        val xrefOffset = baos.size()
+        writeAscii("xref\n0 ${objects.size + 1}\n")
+        writeAscii("0000000000 65535 f \n")
+        for (off in offsets) {
+            writeAscii(String.format(java.util.Locale.US, "%010d 00000 n \n", off))
+        }
+        writeAscii("trailer\n<< /Size ${objects.size + 1} /Root 1 0 R >>\nstartxref\n$xrefOffset\n%%EOF\n")
+        out.write(baos.toByteArray())
     }
 
     suspend fun exportDocxToUri(uri: Uri, sections: ResumeSections): Result<Unit> = withContext(Dispatchers.IO) {

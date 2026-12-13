@@ -491,6 +491,12 @@ fun BuscarScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
+                    value = filters.workMode,
+                    onValueChange = { v -> onUpdateFilters { it.copy(workMode = v) } },
+                    label = { Text("Modalidade (ex.: Remoto, Hibrido)") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
                     value = filters.contractType,
                     onValueChange = { v -> onUpdateFilters { it.copy(contractType = v) } },
                     label = { Text("Tipo de contrato") },
@@ -500,6 +506,12 @@ fun BuscarScreen(
                     value = filters.language,
                     onValueChange = { v -> onUpdateFilters { it.copy(language = v) } },
                     label = { Text("Idioma") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = filters.timezone,
+                    onValueChange = { v -> onUpdateFilters { it.copy(timezone = v) } },
+                    label = { Text("Fuso horario (ex.: Americas, UTC-3, Flexivel)") },
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {

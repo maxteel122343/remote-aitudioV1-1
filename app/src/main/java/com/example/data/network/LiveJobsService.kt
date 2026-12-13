@@ -1,6 +1,6 @@
 package com.example.data.network
 
-import android.text.Html
+import com.example.BuildConfig
 import com.example.model.CompanyProfile
 import com.example.model.Job
 import com.example.model.JobFreshnessStatus
@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -15,14 +16,12 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
-import java.util.concurrent.TimeUnit
 
 class LiveJobsService {
 
     companion object {
         private const val REMOTIVE_URL = "https://remotive.com/api/remote-jobs?limit=60"
         private const val HIMALAYAS_URL = "https://himalayas.app/jobs/api?limit=40"
-        private val SEVEN_DAYS_MS = TimeUnit.DAYS.toMillis(7)
     }
 
     suspend fun fetchLiveJobs(companies: List<CompanyProfile>): Result<List<Job>> = withContext(Dispatchers.IO) {
@@ -30,18 +29,21 @@ class LiveJobsService {
             val nowMillis = System.currentTimeMillis()
             val companyLookup = companies.associateBy { it.name.trim().lowercase() }
 
-            val (remotiveJobs, himalayasJobs) = coroutineScope {
+            val (supabaseCatalogJobs, remotiveJobs, himalayasJobs) = coroutineScope {
+                val s = async { runCatching { fetchSupabaseCatalogJobs(nowMillis, companyLookup) } }
                 val r = async { runCatching { fetchRemotive(nowMillis, companyLookup) } }
                 val h = async { runCatching { fetchHimalayas(nowMillis, companyLookup) } }
-                r.await() to h.await()
+                Triple(s.await(), r.await(), h.await())
             }
 
-            if (remotiveJobs.isFailure && himalayasJobs.isFailure) {
+            if (remotiveJobs.isFailure && himalayasJobs.isFailure && supabaseCatalogJobs.getOrDefault(emptyList()).isEmpty()) {
                 val err = remotiveJobs.exceptionOrNull() ?: himalayasJobs.exceptionOrNull()
                 return@withContext Result.failure(err ?: IllegalStateException("Falha ao consultar fontes de vagas."))
             }
 
-            val combined = (remotiveJobs.getOrDefault(emptyList()) + himalayasJobs.getOrDefault(emptyList()))
+            val combined = supabaseCatalogJobs.getOrDefault(emptyList()) +
+                remotiveJobs.getOrDefault(emptyList()) +
+                himalayasJobs.getOrDefault(emptyList())
             val deduped = deduplicateJobs(combined)
             Result.success(deduped)
         } catch (e: Exception) {
@@ -49,18 +51,19 @@ class LiveJobsService {
         }
     }
 
-    private fun fetchUrl(urlString: String): String {
+    private fun fetchUrl(urlString: String, headers: Map<String, String> = emptyMap()): String {
         val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 10_000
             readTimeout = 12_000
             setRequestProperty("Accept", "application/json")
             setRequestProperty("User-Agent", "CareerHubAndroid/1.0")
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
         }
         try {
             val code = conn.responseCode
             if (code !in 200..299) {
-                throw IllegalStateException("HTTP $code ao consultar $urlString")
+                throw IllegalStateException("HTTP $code ao consultar fonte publica.")
             }
             return conn.inputStream.bufferedReader().use { it.readText() }
         } finally {
@@ -68,8 +71,79 @@ class LiveJobsService {
         }
     }
 
-    private fun fetchRemotive(nowMillis: Long, companyLookup: Map<String, CompanyProfile>): List<Job> {
-        val raw = fetchUrl(REMOTIVE_URL)
+    private fun fetchSupabaseCatalogJobs(nowMillis: Long, companyLookup: Map<String, CompanyProfile>): List<Job> {
+        val baseUrl = BuildConfig.SUPABASE_URL.trim().trimEnd('/')
+        val anonKey = BuildConfig.SUPABASE_ANON_KEY.trim()
+        if (baseUrl.isBlank() || anonKey.isBlank()) return emptyList()
+
+        val raw = fetchUrl(
+            "$baseUrl/rest/v1/jobs?select=*&order=verified_at.desc.nullslast&limit=100",
+            headers = mapOf("apikey" to anonKey, "Authorization" to "Bearer $anonKey")
+        )
+        val arr = JSONArray(raw)
+        val list = mutableListOf<Job>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val applyUrl = obj.optString("apply_url").trim()
+            val sourceUrl = obj.optString("source_url").trim()
+            val verifiedAt = parseIsoDateMillis(obj.optString("verified_at"))
+            val publishedAt = parseIsoDateMillis(obj.optString("published_at"))
+            val officialConfirmed = obj.optBoolean("official_open_confirmed", false)
+            val explicitlyClosed = obj.optBoolean("is_explicitly_closed", false)
+            val sourceKind = if (officialConfirmed) JobSourceKind.OFFICIAL_ATS else JobSourceKind.AGGREGATOR
+
+            val freshness = JobFreshnessValidator.evaluateFreshness(
+                FreshnessCheckInput(
+                    sourceKind = sourceKind,
+                    officialOpenConfirmed = officialConfirmed,
+                    isExplicitlyClosed = explicitlyClosed,
+                    verifiedAtMillis = verifiedAt,
+                    publishedAtMillis = publishedAt,
+                    applyUrl = applyUrl,
+                    sourceUrl = sourceUrl
+                ),
+                nowMillis = nowMillis
+            )
+
+            val company = obj.optString("company").trim()
+            val title = obj.optString("title").trim()
+            if (title.isBlank() || company.isBlank()) continue
+
+            list.add(
+                Job(
+                    id = obj.optString("id"),
+                    title = title,
+                    company = company,
+                    companySlug = obj.optString("company_slug").takeIf { it.isNotBlank() }
+                        ?: companyLookup[company.lowercase()]?.slug,
+                    descriptionSummary = obj.optString("description_summary").ifBlank { "Nao informado" },
+                    requirements = jsonArrayToList(obj.optJSONArray("requirements")),
+                    workMode = obj.optString("work_mode").ifBlank { "100% Remoto" },
+                    contractType = obj.optString("contract_type").ifBlank { "Nao informado" },
+                    seniority = obj.optString("seniority").ifBlank { "Nao informado" },
+                    eligibleRegions = jsonArrayToList(obj.optJSONArray("eligible_regions")),
+                    eligibilityDisplay = obj.optString("eligibility_display").ifBlank { "Nao informado" },
+                    languageRequirement = obj.optString("language_requirement").ifBlank { "Nao informado" },
+                    timezoneRequirement = obj.optString("timezone_requirement").ifBlank { "Nao informado" },
+                    skills = jsonArrayToList(obj.optJSONArray("skills")),
+                    salaryDisplay = obj.optString("salary_display").ifBlank { "Nao informado" },
+                    salarySource = obj.optString("salary_source").ifBlank { "Nao informado" },
+                    applyUrl = applyUrl,
+                    sourceName = obj.optString("source_name").ifBlank { "Catalogo oficial" },
+                    sourceUrl = sourceUrl,
+                    additionalSources = jsonArrayToList(obj.optJSONArray("additional_sources")),
+                    publishedAtMillis = publishedAt,
+                    verifiedAtMillis = verifiedAt,
+                    officialOpenConfirmed = officialConfirmed,
+                    freshnessStatus = freshness,
+                    dedupKey = obj.optString("dedup_key").ifBlank { buildDedupKey(applyUrl, company, title) }
+                )
+            )
+        }
+        return list
+    }
+
+    internal fun parseRemotiveJson(raw: String, nowMillis: Long, companyLookup: Map<String, CompanyProfile>): List<Job> {
         val root = JSONObject(raw)
         val arr = root.optJSONArray("jobs") ?: return emptyList()
         val list = mutableListOf<Job>()
@@ -78,11 +152,25 @@ class LiveJobsService {
             val title = obj.optString("title").trim()
             val company = obj.optString("company_name").trim()
             val url = obj.optString("url").trim()
-            if (title.isBlank() || company.isBlank() || url.isBlank()) continue
+            if (title.isBlank() || company.isBlank() || !JobFreshnessValidator.isValidHttpUrl(url)) continue
 
             val pubStr = obj.optString("publication_date").trim()
             val pubMillis = parseIsoDateMillis(pubStr)
-            val freshness = computeFreshness(pubMillis, nowMillis, url)
+            // Remotive is an aggregator: it does NOT provide an official employer ATS open-application confirmation
+            // nor a verified_at timestamp from the official ATS. Never set verifiedAtMillis = nowMillis here.
+            val verifiedAtMillis: Long? = null
+            val freshness = JobFreshnessValidator.evaluateFreshness(
+                FreshnessCheckInput(
+                    sourceKind = JobSourceKind.AGGREGATOR,
+                    officialOpenConfirmed = false,
+                    isExplicitlyClosed = false,
+                    verifiedAtMillis = verifiedAtMillis,
+                    publishedAtMillis = pubMillis,
+                    applyUrl = url,
+                    sourceUrl = url
+                ),
+                nowMillis = nowMillis
+            )
 
             val rawLocation = obj.optString("candidate_required_location").trim()
             val eligibleList = parseEligibleRegions(rawLocation)
@@ -126,10 +214,11 @@ class LiveJobsService {
                     salaryDisplay = salaryDisplay,
                     salarySource = salarySource,
                     applyUrl = url,
-                    sourceName = "Remotive API",
+                    sourceName = "Remotive API (agregador — sem confirmacao oficial)",
                     sourceUrl = url,
                     publishedAtMillis = pubMillis,
-                    verifiedAtMillis = nowMillis,
+                    verifiedAtMillis = verifiedAtMillis,
+                    officialOpenConfirmed = false,
                     freshnessStatus = freshness,
                     dedupKey = buildDedupKey(url, company, title)
                 )
@@ -138,8 +227,12 @@ class LiveJobsService {
         return list
     }
 
-    private fun fetchHimalayas(nowMillis: Long, companyLookup: Map<String, CompanyProfile>): List<Job> {
-        val raw = fetchUrl(HIMALAYAS_URL)
+    private fun fetchRemotive(nowMillis: Long, companyLookup: Map<String, CompanyProfile>): List<Job> {
+        val raw = fetchUrl(REMOTIVE_URL)
+        return parseRemotiveJson(raw, nowMillis, companyLookup)
+    }
+
+    internal fun parseHimalayasJson(raw: String, nowMillis: Long, companyLookup: Map<String, CompanyProfile>): List<Job> {
         val root = JSONObject(raw)
         val arr = root.optJSONArray("jobs") ?: return emptyList()
         val list = mutableListOf<Job>()
@@ -148,11 +241,25 @@ class LiveJobsService {
             val title = obj.optString("title").trim()
             val company = obj.optString("companyName").trim()
             val applyUrl = obj.optString("applicationLink").trim().ifBlank { obj.optString("guid").trim() }
-            if (title.isBlank() || company.isBlank() || applyUrl.isBlank()) continue
+            val sourceGuid = obj.optString("guid").trim().ifBlank { applyUrl }
+            if (title.isBlank() || company.isBlank() || !JobFreshnessValidator.isValidHttpUrl(applyUrl)) continue
 
             val pubEpochSec = obj.optLong("pubDate", 0L)
             val pubMillis = if (pubEpochSec > 0L) pubEpochSec * 1000L else null
-            val freshness = computeFreshness(pubMillis, nowMillis, applyUrl)
+            // Himalayas is an aggregator: do NOT set verifiedAtMillis = nowMillis without official ATS confirmation.
+            val verifiedAtMillis: Long? = null
+            val freshness = JobFreshnessValidator.evaluateFreshness(
+                FreshnessCheckInput(
+                    sourceKind = JobSourceKind.AGGREGATOR,
+                    officialOpenConfirmed = false,
+                    isExplicitlyClosed = false,
+                    verifiedAtMillis = verifiedAtMillis,
+                    publishedAtMillis = pubMillis,
+                    applyUrl = applyUrl,
+                    sourceUrl = sourceGuid
+                ),
+                nowMillis = nowMillis
+            )
 
             val locArr = obj.optJSONArray("locationRestrictions")
             val eligibleList = mutableListOf<String>()
@@ -193,7 +300,6 @@ class LiveJobsService {
                 }
             }
             val companySlug = companyLookup[company.lowercase()]?.slug
-            val sourceGuid = obj.optString("guid").trim().ifBlank { applyUrl }
 
             list.add(
                 Job(
@@ -214,10 +320,11 @@ class LiveJobsService {
                     salaryDisplay = salaryDisplay,
                     salarySource = salarySource,
                     applyUrl = applyUrl,
-                    sourceName = "Himalayas API",
+                    sourceName = "Himalayas API (agregador — sem confirmacao oficial)",
                     sourceUrl = sourceGuid,
                     publishedAtMillis = pubMillis,
-                    verifiedAtMillis = nowMillis,
+                    verifiedAtMillis = verifiedAtMillis,
+                    officialOpenConfirmed = false,
                     freshnessStatus = freshness,
                     dedupKey = buildDedupKey(applyUrl, company, title)
                 )
@@ -226,17 +333,12 @@ class LiveJobsService {
         return list
     }
 
-    private fun computeFreshness(pubMillis: Long?, nowMillis: Long, applyUrl: String): JobFreshnessStatus {
-        if (applyUrl.isBlank() || pubMillis == null) return JobFreshnessStatus.UNCONFIRMED
-        val age = nowMillis - pubMillis
-        return if (age in 0..SEVEN_DAYS_MS) {
-            JobFreshnessStatus.ACTIVE_CONFIRMED
-        } else {
-            JobFreshnessStatus.UNCONFIRMED
-        }
+    private fun fetchHimalayas(nowMillis: Long, companyLookup: Map<String, CompanyProfile>): List<Job> {
+        val raw = fetchUrl(HIMALAYAS_URL)
+        return parseHimalayasJson(raw, nowMillis, companyLookup)
     }
 
-    private fun deduplicateJobs(jobs: List<Job>): List<Job> {
+    internal fun deduplicateJobs(jobs: List<Job>): List<Job> {
         val byKey = linkedMapOf<String, Job>()
         for (job in jobs) {
             val key = job.dedupKey.ifBlank { "${job.company.lowercase()}|${job.title.lowercase()}" }
@@ -244,21 +346,32 @@ class LiveJobsService {
             if (existing == null) {
                 byKey[key] = job
             } else {
-                val mergedSources = (existing.additionalSources + job.sourceName)
-                    .filter { it != existing.sourceName }
+                val mergedSources = (existing.additionalSources + existing.sourceName + job.sourceName)
                     .distinct()
                 val preferred = if (existing.freshnessStatus == JobFreshnessStatus.ACTIVE_CONFIRMED) existing else job
-                byKey[key] = preferred.copy(additionalSources = mergedSources)
+                byKey[key] = preferred.copy(
+                    additionalSources = mergedSources.filter { it != preferred.sourceName }
+                )
             }
         }
         return byKey.values.toList()
     }
 
-    private fun buildDedupKey(url: String, company: String, title: String): String {
-        val cleanUrl = url.substringBefore("?").trimEnd('/').lowercase()
+    internal fun buildDedupKey(url: String, company: String, title: String): String {
+        val cleanUrl = url.substringBefore("?").substringBefore("#").trimEnd('/').lowercase()
         val normCompany = company.lowercase().replace(Regex("[^a-z0-9]"), "")
         val normTitle = title.lowercase().replace(Regex("[^a-z0-9]"), "")
         return "$normCompany:$normTitle|${cleanUrl.hashCode()}"
+    }
+
+    private fun jsonArrayToList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val v = arr.optString(i).trim()
+                if (v.isNotBlank()) add(v)
+            }
+        }
     }
 
     private fun parseIsoDateMillis(raw: String): Long? {
@@ -270,8 +383,13 @@ class LiveJobsService {
 
     private fun stripHtml(html: String): String {
         if (html.isBlank()) return ""
-        return Html.fromHtml(html, Html.FROM_HTML_MODE_COMPACT)
-            .toString()
+        return html
+            .replace(Regex("<[^>]+>"), " ")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&nbsp;", " ")
             .replace(Regex("\\s+"), " ")
             .trim()
     }

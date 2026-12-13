@@ -1,6 +1,6 @@
 package com.example.data.ai
 
-import com.example.data.repository.MatchingEngine
+import com.example.BuildConfig
 import com.example.model.CandidateProfile
 import com.example.model.InterviewPracticeMode
 import com.example.model.InterviewTurn
@@ -9,9 +9,12 @@ import com.example.model.JobApplicationItem
 import com.example.model.ResumeLanguage
 import com.example.model.ResumeSections
 import com.example.model.SearchFilters
-
-const val AI_FIREBASE_NOTICE =
-    "Recursos de IA generativa requerem o Firebase AI Logic habilitado. Exibindo resposta de exemplo estruturada com base nos seus dados locais."
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 
 data class AiChatMessage(
     val id: String,
@@ -21,7 +24,7 @@ data class AiChatMessage(
     val referencedJobId: String? = null,
     val referencedJobTitle: String? = null,
     val sourceUrl: String? = null,
-    val isPlaceholderNoticeShown: Boolean = false
+    val isError: Boolean = false
 )
 
 data class AiInterviewFeedback(
@@ -48,146 +51,116 @@ data class AiReflectionResponse(
     val suggestedActions: List<AiReflectionAction>
 )
 
+class AiServiceException(message: String) : IllegalStateException(message)
+
 interface AiRepository {
-    suspend fun proposeFiltersFromQuery(naturalQuery: String, profile: CandidateProfile): SearchFilters
+    val isConfigured: Boolean
+    val statusNotice: String
+
     suspend fun answerCareerQuestion(
         question: String,
         profile: CandidateProfile,
         focusedJob: Job?,
-        availableJobs: List<Job>
-    ): AiChatMessage
+        availableJobs: List<Job>,
+        consentGranted: Boolean
+    ): Result<AiChatMessage>
 
     suspend fun generateInterviewQuestion(
         job: Job,
         profile: CandidateProfile,
         mode: InterviewPracticeMode,
-        turnIndex: Int
-    ): String
+        turnIndex: Int,
+        consentGranted: Boolean
+    ): Result<String>
 
     suspend fun evaluateInterviewAnswer(
         job: Job,
         question: String,
         answer: String,
-        mode: InterviewPracticeMode
-    ): AiInterviewFeedback
+        mode: InterviewPracticeMode,
+        consentGranted: Boolean
+    ): Result<AiInterviewFeedback>
 
     suspend fun summarizeInterviewSession(
         job: Job,
-        turns: List<InterviewTurn>
-    ): String
+        turns: List<InterviewTurn>,
+        consentGranted: Boolean
+    ): Result<String>
 
     suspend fun generateResumeSuggestions(
         sections: ResumeSections,
         targetJob: Job?,
         profile: CandidateProfile,
-        language: ResumeLanguage
-    ): List<AiResumeSuggestion>
+        language: ResumeLanguage,
+        consentGranted: Boolean
+    ): Result<List<AiResumeSuggestion>>
 
     suspend fun generatePostApplicationReflection(
         application: JobApplicationItem,
         job: Job?,
-        profile: CandidateProfile
-    ): AiReflectionResponse
+        profile: CandidateProfile,
+        consentGranted: Boolean
+    ): Result<AiReflectionResponse>
 }
 
 /**
- * Placeholder implementation used when Firebase setup was declined.
- * All outputs are grounded strictly in confirmed local profile/job facts and
- * clearly labeled as structured sample responses requiring Firebase AI Logic for generative AI.
+ * Integracao real com Cloudflare Workers AI via endpoint server-side (BuildConfig.AI_ENDPOINT_URL).
+ * Nenhuma chave privada (CLOUDFLARE_API_TOKEN) existe no cliente Android.
+ * Falhas de rede, ausencia de configuracao ou erro de resposta retornam Result.failure explicito,
+ * nunca respostas ficticias simulando IA real.
  */
-class PlaceholderAiRepository : AiRepository {
+class WorkersAiRepository(
+    private val endpointBaseUrl: String = BuildConfig.AI_ENDPOINT_URL
+) : AiRepository {
 
-    override suspend fun proposeFiltersFromQuery(
-        naturalQuery: String,
-        profile: CandidateProfile
-    ): SearchFilters {
-        val lower = naturalQuery.lowercase()
-        val techs = listOf("kotlin", "android", "react", "typescript", "python", "go", "java", "node", "sql", "aws", "flutter")
-        val matchedTech = techs.firstOrNull { it in lower }?.replaceFirstChar { it.uppercase() } ?: ""
-        val matchedCountry = when {
-            "brasil" in lower || "brazil" in lower -> "Brasil"
-            "latam" in lower -> "LATAM"
-            "global" in lower -> "Global"
-            else -> ""
-        }
-        val matchedSeniority = when {
-            "senior" in lower || "sênior" in lower -> "Senior"
-            "pleno" in lower || "mid" in lower -> "Pleno"
-            "junior" in lower || "júnior" in lower -> "Junior"
-            else -> ""
-        }
-        val cleanedQuery = naturalQuery
-            .replace(Regex("\\b(vagas?|remotas?|para|com|em|no|na|quero|buscar)\\b", RegexOption.IGNORE_CASE), "")
-            .trim()
-            .take(40)
+    private val cleanBaseUrl: String
+        get() = endpointBaseUrl.trim().trimEnd('/')
 
-        return SearchFilters(
-            query = if (matchedTech.isBlank()) cleanedQuery else matchedTech,
-            eligibleCountry = matchedCountry.ifBlank { profile.residenceCountry },
-            technology = matchedTech,
-            seniority = matchedSeniority,
-            onlyWithSalary = "salário" in lower || "salario" in lower
-        )
-    }
+    override val isConfigured: Boolean
+        get() = cleanBaseUrl.startsWith("https://") || cleanBaseUrl.startsWith("http://")
+
+    override val statusNotice: String
+        get() = if (isConfigured) {
+            "Assistente conectado ao endpoint server-side Cloudflare Workers AI. Sugestoes sao rascunhos revisaveis com fonte explicita."
+        } else {
+            "Endpoint server-side do Cloudflare Workers AI nao configurado (AI_ENDPOINT_URL). Configure a URL do Worker para ativar respostas generativas; nenhuma resposta ficticia sera exibida."
+        }
 
     override suspend fun answerCareerQuestion(
         question: String,
         profile: CandidateProfile,
         focusedJob: Job?,
-        availableJobs: List<Job>
-    ): AiChatMessage {
-        val lower = question.lowercase()
-        if (focusedJob != null && ("vaga" in lower || "requisit" in lower || "resum" in lower || "compativ" in lower || "combina" in lower)) {
-            val eval = MatchingEngine.evaluateJob(focusedJob, profile)
-            val text = buildString {
-                appendLine("[Exemplo local — requer Firebase AI Logic para sintese generativa]")
-                appendLine()
-                appendLine("Resumo factual de ${focusedJob.title} (${focusedJob.company}):")
-                appendLine("- Modalidade: ${focusedJob.workMode} | Contrato: ${focusedJob.contractType}")
-                appendLine("- Elegibilidade: ${focusedJob.eligibilityDisplay} (${eval.eligibilityStatus.labelPt})")
-                appendLine("- Salario: ${focusedJob.salaryDisplay}")
-                if (eval.matchReasons.isNotEmpty()) {
-                    appendLine("\nPontos em comum com seu perfil:")
-                    eval.matchReasons.forEach { appendLine("• $it") }
-                }
-                if (eval.knownGaps.isNotEmpty()) {
-                    appendLine("\nLacunas ou dados nao informados:")
-                    eval.knownGaps.forEach { appendLine("• $it") }
-                }
-                appendLine("\nFonte: ${focusedJob.sourceName}")
-            }
-            return AiChatMessage(
-                id = "ai_${System.currentTimeMillis()}",
-                isUser = false,
-                text = text.trim(),
-                referencedJobId = focusedJob.id,
-                referencedJobTitle = "${focusedJob.title} — ${focusedJob.company}",
-                sourceUrl = focusedJob.sourceUrl,
-                isPlaceholderNoticeShown = true
+        availableJobs: List<Job>,
+        consentGranted: Boolean
+    ): Result<AiChatMessage> = postAiJson("/api/ai/chat", consentGranted) {
+        put("consentGranted", consentGranted)
+        put("question", question.trim().take(600))
+        put("profile", minimizeProfile(profile))
+        focusedJob?.let { put("focusedJob", minimizeJob(it)) }
+        put("availableJobs", JSONArray().apply {
+            availableJobs.take(5).forEach { put(minimizeJob(it)) }
+        })
+    }.mapCatching { root ->
+        val answer = root.optString("answer").trim()
+        if (answer.isBlank()) throw AiServiceException("Resposta vazia do servico de IA.")
+        val proposedObj = root.optJSONObject("proposedFilters")
+        val proposedFilters = proposedObj?.let { f ->
+            SearchFilters(
+                query = f.optString("query"),
+                eligibleCountry = f.optString("eligibleCountry"),
+                technology = f.optString("technology"),
+                seniority = f.optString("seniority"),
+                onlyWithSalary = f.optBoolean("onlyWithSalary", false)
             )
         }
-
-        val proposed = proposeFiltersFromQuery(question, profile)
-        val matchingCount = availableJobs.count { job ->
-            val q = proposed.query.lowercase()
-            q.isBlank() || job.title.lowercase().contains(q) || job.skills.any { it.lowercase().contains(q) }
-        }
-        val text = buildString {
-            appendLine("[Exemplo local — requer Firebase AI Logic para conversa generativa]")
-            appendLine()
-            appendLine("Filtros sugeridos a partir do seu pedido (revise antes de aplicar):")
-            if (proposed.query.isNotBlank()) appendLine("• Termo: ${proposed.query}")
-            if (proposed.eligibleCountry.isNotBlank()) appendLine("• Pais/Regiao: ${proposed.eligibleCountry}")
-            if (proposed.technology.isNotBlank()) appendLine("• Tecnologia: ${proposed.technology}")
-            if (proposed.seniority.isNotBlank()) appendLine("• Nivel: ${proposed.seniority}")
-            appendLine("\nEncontramos $matchingCount vaga(s) carregadas que podem se aproximar desses criterios. Se faltar algum detalhe do seu perfil, voce pode ajustar na aba Perfil.")
-        }
-        return AiChatMessage(
+        AiChatMessage(
             id = "ai_${System.currentTimeMillis()}",
             isUser = false,
-            text = text.trim(),
-            proposedFilters = proposed,
-            isPlaceholderNoticeShown = true
+            text = answer,
+            proposedFilters = proposedFilters,
+            referencedJobId = root.optString("referencedJobId").takeIf { it.isNotBlank() },
+            referencedJobTitle = root.optString("referencedJobTitle").takeIf { it.isNotBlank() },
+            sourceUrl = root.optString("sourceUrl").takeIf { it.isNotBlank() }
         )
     }
 
@@ -195,78 +168,60 @@ class PlaceholderAiRepository : AiRepository {
         job: Job,
         profile: CandidateProfile,
         mode: InterviewPracticeMode,
-        turnIndex: Int
-    ): String {
-        val mainSkill = job.skills.firstOrNull() ?: profile.skills.firstOrNull() ?: "sua area principal"
-        val questions = when (mode) {
-            InterviewPracticeMode.JOB_QUESTIONS -> listOf(
-                "Simulacao (nao garante perguntas reais da empresa): Considerando a vaga '${job.title}' na ${job.company}, qual experiencia real voce teve usando $mainSkill que melhor se conecta aos requisitos publicados?",
-                "Em um ambiente '${job.workMode}', como voce organiza comunicacao assincrona, documentacao e alinhamento com o time em entregas complexas?",
-                "Olhando os requisitos da vaga (${job.requirements.firstOrNull() ?: "qualidade e colaboracao tecnica"}), qual foi o maior desafio tecnico que voce resolveu recentemente e qual resultado concreto alcancou?"
-            )
-            InterviewPracticeMode.STAR_STRUCTURE -> listOf(
-                "Vamos estruturar um exemplo real no formato STAR (Situacao, Tarefa, Acao, Resultado) para '${job.title}': descreva uma situacao em que voce precisou resolver um problema dificil usando $mainSkill.",
-                "Agora descreva um momento em que voce recebeu feedback ou precisou mudar de abordagem tecnica durante um projeto. Qual foi a sua Acao e o Resultado observavel?",
-                "Para encerrar a pratica STAR: conte um caso real de colaboracao remota onde sua iniciativa evitou atrasos ou melhorou a qualidade da entrega."
-            )
+        turnIndex: Int,
+        consentGranted: Boolean
+    ): Result<String> = postAiJson("/api/ai/interview/question", consentGranted) {
+        put("consentGranted", consentGranted)
+        put("job", minimizeJob(job))
+        put("profile", minimizeProfile(profile))
+        put("mode", mode.name)
+        put("turnIndex", turnIndex)
+    }.mapCatching { root ->
+        root.optString("question").trim().ifBlank {
+            throw AiServiceException("Nao foi possivel gerar a pergunta de entrevista.")
         }
-        return questions[turnIndex % questions.size]
     }
 
     override suspend fun evaluateInterviewAnswer(
         job: Job,
         question: String,
         answer: String,
-        mode: InterviewPracticeMode
-    ): AiInterviewFeedback {
-        val words = answer.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
-        val hasMetrics = Regex("\\d+").containsMatchIn(answer)
-        val mentionsJobSkills = job.skills.any { it.lowercase() in answer.lowercase() }
-
-        val clarity = if (words.size >= 25) {
-            "Boa extensao (${words.size} palavras). Verifique se a ideia central aparece logo nas primeiras duas frases."
-        } else {
-            "Resposta curta (${words.size} palavras). Tente detalhar contexto e papel individual para dar mais clareza."
-        }
-
-        val specificity = if (hasMetrics) {
-            "Ponto positivo: voce incluiu numeros ou marcos concretos na explicacao."
-        } else {
-            "Sugestao: se houver um resultado real mensuravel (tempo reduzido, entregas, escala), inclua apenas fatos que voce realmente vivenciou."
-        }
-
-        val alignment = if (mentionsJobSkills || job.skills.isEmpty()) {
-            "Sua resposta dialoga com as competencias da vaga ${job.title}."
-        } else {
-            "A vaga destaca ${job.skills.take(3).joinToString(", ")}; se voce tiver experiencia real com alguma delas, conecte explicitamente na resposta."
-        }
-
-        val starTip = if (mode == InterviewPracticeMode.STAR_STRUCTURE) {
-            "Confira os 4 blocos STAR: Situacao (contexto), Tarefa (sua responsabilidade), Acao (o que voce fez) e Resultado (efeito real)."
-        } else {
-            "Mantenha foco nos fatos da sua experiencia; evite generalizacoes e destaque decisoes que voce tomou."
-        }
-
-        return AiInterviewFeedback(
-            clarityNote = clarity,
-            specificityNote = specificity,
-            requirementAlignmentNote = alignment,
-            starTip = starTip
+        mode: InterviewPracticeMode,
+        consentGranted: Boolean
+    ): Result<AiInterviewFeedback> = postAiJson("/api/ai/interview/evaluate", consentGranted) {
+        put("consentGranted", consentGranted)
+        put("job", minimizeJob(job))
+        put("question", question.take(500))
+        put("answer", answer.take(2000))
+        put("mode", mode.name)
+    }.mapCatching { root ->
+        AiInterviewFeedback(
+            clarityNote = root.optString("clarityNote").ifBlank { "Nao informado" },
+            specificityNote = root.optString("specificityNote").ifBlank { "Nao informado" },
+            requirementAlignmentNote = root.optString("requirementAlignmentNote").ifBlank { "Nao informado" },
+            starTip = root.optString("starTip").ifBlank { "Nao informado" }
         )
     }
 
     override suspend fun summarizeInterviewSession(
         job: Job,
-        turns: List<InterviewTurn>
-    ): String {
-        val answered = turns.count { !it.skipped && it.answer.isNotBlank() }
-        val skipped = turns.count { it.skipped }
-        return buildString {
-            appendLine("Resumo da simulacao para ${job.title} (${job.company}) — exemplo estruturado:")
-            appendLine("• Perguntas respondidas: $answered | Puladas: $skipped")
-            appendLine("• Pontos fortes: pratica ativa alinhada ao contexto da vaga sem inventar experiencias.")
-            appendLine("• Itens para revisar: releia seus exemplos destacando sua acao individual e resultados reais.")
-            appendLine("\nNota: esta simulacao e um apoio textual e nao preve as perguntas reais da empresa.")
+        turns: List<InterviewTurn>,
+        consentGranted: Boolean
+    ): Result<String> = postAiJson("/api/ai/interview/summarize", consentGranted) {
+        put("consentGranted", consentGranted)
+        put("job", minimizeJob(job))
+        put("turns", JSONArray().apply {
+            turns.take(12).forEach { t ->
+                put(JSONObject().apply {
+                    put("question", t.question)
+                    put("answer", t.answer)
+                    put("skipped", t.skipped)
+                })
+            }
+        })
+    }.mapCatching { root ->
+        root.optString("summary").trim().ifBlank {
+            throw AiServiceException("Nao foi possivel resumir a sessao.")
         }
     }
 
@@ -274,112 +229,162 @@ class PlaceholderAiRepository : AiRepository {
         sections: ResumeSections,
         targetJob: Job?,
         profile: CandidateProfile,
-        language: ResumeLanguage
-    ): List<AiResumeSuggestion> {
-        val suggestions = mutableListOf<AiResumeSuggestion>()
-        val targetSkills = targetJob?.skills?.take(4).orEmpty()
-        val confirmedSkills = profile.skills.filter { skill ->
-            targetSkills.any { it.equals(skill, ignoreCase = true) }
-        }
-
-        if (language == ResumeLanguage.EN) {
-            suggestions.add(
-                AiResumeSuggestion(
-                    sectionName = "Resumo profissional (English draft)",
-                    suggestedText = buildString {
-                        append(profile.targetRole.ifBlank { sections.headline.ifBlank { "Software Professional" } })
-                        append(" based in ${profile.residenceCountry.ifBlank { "Brazil" }}, focused on remote collaboration")
-                        if (profile.skills.isNotEmpty()) {
-                            append(" with confirmed experience in ${profile.skills.joinToString(", ")}")
-                        }
-                        append(".")
-                    },
-                    rationale = "Rascunho em ingles baseado apenas nos dados confirmados do seu perfil (revise antes de aceitar)."
+        language: ResumeLanguage,
+        consentGranted: Boolean
+    ): Result<List<AiResumeSuggestion>> = postAiJson("/api/ai/resume/suggest", consentGranted) {
+        put("consentGranted", consentGranted)
+        put("language", language.code)
+        put("profile", minimizeProfile(profile))
+        targetJob?.let { put("targetJob", minimizeJob(it)) }
+        put("sections", JSONObject().apply {
+            put("headline", sections.headline.take(200))
+            put("summary", sections.summary.take(1200))
+            put("experience", sections.experience.take(2500))
+            put("skills", sections.skills.take(400))
+            put("education", sections.education.take(400))
+            put("languages", sections.languages.take(200))
+        })
+    }.mapCatching { root ->
+        val arr = root.optJSONArray("suggestions") ?: JSONArray()
+        buildList {
+            for (i in 0 until minOf(arr.length(), 3)) {
+                val obj = arr.optJSONObject(i) ?: continue
+                add(
+                    AiResumeSuggestion(
+                        sectionName = obj.optString("sectionName").ifBlank { "Sugestao" },
+                        suggestedText = obj.optString("suggestedText"),
+                        rationale = obj.optString("rationale")
+                    )
                 )
-            )
-        } else {
-            suggestions.add(
-                AiResumeSuggestion(
-                    sectionName = "Resumo profissional (pt-BR)",
-                    suggestedText = buildString {
-                        append(profile.targetRole.ifBlank { sections.headline.ifBlank { "Profissional de Tecnologia" } })
-                        append(" com residencia em ${profile.residenceCountry.ifBlank { "Brasil" }}, disponibilidade para atuacao remota")
-                        if (profile.skills.isNotEmpty()) {
-                            append(" e foco em ${profile.skills.joinToString(", ")}")
-                        }
-                        append(".")
-                    },
-                    rationale = "Usa exclusivamente informacoes confirmadas no seu perfil."
-                )
-            )
-        }
-
-        if (targetJob != null && confirmedSkills.isNotEmpty()) {
-            suggestions.add(
-                AiResumeSuggestion(
-                    sectionName = "Competencias alinhadas a vaga ${targetJob.title}",
-                    suggestedText = (confirmedSkills + profile.skills).distinct().joinToString(" • "),
-                    rationale = "Destaca primeiro as competencias do seu perfil que tambem aparecem nos requisitos da vaga."
-                )
-            )
-        }
-        return suggestions
+            }
+        }.ifEmpty { throw AiServiceException("Nenhuma sugestao estruturada retornada.") }
     }
 
     override suspend fun generatePostApplicationReflection(
         application: JobApplicationItem,
         job: Job?,
-        profile: CandidateProfile
-    ): AiReflectionResponse {
-        val hasCompanyFeedback = application.companyFeedback.isNotBlank()
+        profile: CandidateProfile,
+        consentGranted: Boolean
+    ): Result<AiReflectionResponse> = postAiJson("/api/ai/reflection", consentGranted) {
+        put("consentGranted", consentGranted)
+        put("application", JSONObject().apply {
+            put("jobTitle", application.jobTitle)
+            put("company", application.company)
+            put("status", application.status.labelPt)
+            put("companyFeedback", application.companyFeedback.take(600))
+            put("personalReflection", application.personalReflection.take(600))
+        })
+        job?.let { put("job", minimizeJob(it)) }
+        put("profile", minimizeProfile(profile))
+    }.mapCatching { root ->
         val evidence = mutableListOf<String>()
-        evidence.add("Candidatura: ${application.jobTitle} (${application.company}) — status ${application.status.labelPt}")
-        if (job != null && job.skills.isNotEmpty()) {
-            evidence.add("Requisitos da vaga: ${job.skills.joinToString(", ")}")
-        } else {
-            evidence.add("Requisitos da vaga: resumo limitado ao registro salvo da candidatura")
+        val evArr = root.optJSONArray("evidenceBreakdown")
+        if (evArr != null) {
+            for (i in 0 until evArr.length()) {
+                val item = evArr.optString(i).trim()
+                if (item.isNotBlank()) evidence.add(item)
+            }
         }
-        if (profile.skills.isNotEmpty()) {
-            evidence.add("Perfil confirmado: ${profile.targetRole.ifBlank { "cargo nao informado" }} | ${profile.skills.joinToString(", ")}")
-        }
-        if (hasCompanyFeedback) {
-            evidence.add("Retorno registrado por voce: \"${application.companyFeedback.take(160)}\"")
-        } else {
-            evidence.add("Retorno da empresa: nao registrado — o motivo do resultado e desconhecido.")
-        }
-
-        val summary = if (hasCompanyFeedback) {
-            "Com base no retorno que voce registrou e nos requisitos da vaga, organizamos ate 3 acoes praticas opcionais para sua proxima etapa."
-        } else {
-            "Como nao houve feedback explicito da empresa, o motivo do resultado e desconhecido. Nao inferimos capacidade profissional ou causa de decisao. Voce pode escolher uma acao pratica opcional abaixo se fizer sentido para voce."
-        }
-
         val actions = mutableListOf<AiReflectionAction>()
-        actions.add(
-            AiReflectionAction(
-                title = "Revisar exemplos reais de projetos para ${application.jobTitle}",
-                evidenceSource = "Baseado na etapa da candidatura (${application.status.labelPt}) e nas suas experiencias confirmadas"
-            )
+        val actArr = root.optJSONArray("suggestedActions")
+        if (actArr != null) {
+            for (i in 0 until minOf(actArr.length(), 3)) {
+                val o = actArr.optJSONObject(i) ?: continue
+                val title = o.optString("title").trim()
+                if (title.isNotBlank()) {
+                    actions.add(
+                        AiReflectionAction(
+                            title = title,
+                            evidenceSource = o.optString("evidenceSource").ifBlank { "Contexto informado" }
+                        )
+                    )
+                }
+            }
+        }
+        AiReflectionResponse(
+            summary = root.optString("summary").ifBlank {
+                throw AiServiceException("Resposta de reflexao invalida.")
+            },
+            evidenceBreakdown = evidence,
+            suggestedActions = actions
         )
-        if (job != null && job.skills.isNotEmpty()) {
-            actions.add(
-                AiReflectionAction(
-                    title = "Destacar no curriculo experiencias reais com ${job.skills.take(2).joinToString(" e ")}",
-                    evidenceSource = "Baseado nos requisitos publicados em ${job.sourceName}"
-                )
+    }
+
+    private suspend fun postAiJson(
+        path: String,
+        consentGranted: Boolean,
+        buildBody: JSONObject.() -> Unit
+    ): Result<JSONObject> = withContext(Dispatchers.IO) {
+        if (!consentGranted) {
+            return@withContext Result.failure(
+                AiServiceException("Consentimento explicito obrigatorio antes de enviar dados para IA.")
             )
         }
-        actions.add(
-            AiReflectionAction(
-                title = "Revisar preferencias de elegibilidade e fuso na sua busca",
-                evidenceSource = "Baseado nas preferencias confirmadas do seu perfil"
+        if (!isConfigured) {
+            return@withContext Result.failure(
+                AiServiceException("Endpoint do Cloudflare Workers AI nao configurado (AI_ENDPOINT_URL).")
             )
-        )
+        }
+        try {
+            val payload = JSONObject().apply(buildBody).toString()
+            val conn = (URL("$cleanBaseUrl$path").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 12_000
+                readTimeout = 25_000
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Accept", "application/json")
+            }
+            try {
+                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val raw = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                if (code !in 200..299) {
+                    val errMsg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "Erro HTTP $code ao consultar Cloudflare Workers AI."
+                    return@withContext Result.failure(AiServiceException(errMsg))
+                }
+                Result.success(JSONObject(raw))
+            } finally {
+                conn.disconnect()
+            }
+        } catch (e: Exception) {
+            Result.failure(
+                AiServiceException(e.localizedMessage ?: "Falha de comunicacao com o endpoint de IA.")
+            )
+        }
+    }
 
-        return AiReflectionResponse(
-            summary = summary,
-            evidenceBreakdown = evidence,
-            suggestedActions = actions.take(3)
-        )
+    private fun minimizeProfile(profile: CandidateProfile): JSONObject = JSONObject().apply {
+        put("targetRole", profile.targetRole.take(120))
+        put("seniority", profile.seniority.take(60))
+        put("skills", JSONArray(profile.skills.take(20)))
+        put("experienceSummary", profile.experienceSummary.take(1200))
+        put("residenceCountry", profile.residenceCountry.take(80))
+        put("eligibleCountries", JSONArray(profile.eligibleCountries.take(10)))
+        put("workModes", JSONArray(profile.workModes.take(5)))
+        put("languages", JSONArray(profile.languages.take(8)))
+        put("timezonePreference", profile.timezonePreference.take(80))
+    }
+
+    private fun minimizeJob(job: Job): JSONObject = JSONObject().apply {
+        put("id", job.id)
+        put("title", job.title.take(180))
+        put("company", job.company.take(120))
+        put("workMode", job.workMode.take(60))
+        put("contractType", job.contractType.take(60))
+        put("seniority", job.seniority.take(60))
+        put("eligibilityDisplay", job.eligibilityDisplay.take(180))
+        put("languageRequirement", job.languageRequirement.take(120))
+        put("timezoneRequirement", job.timezoneRequirement.take(120))
+        put("salaryDisplay", job.salaryDisplay.take(120))
+        put("skills", JSONArray(job.skills.take(12)))
+        put("requirements", JSONArray(job.requirements.take(8)))
+        put("descriptionSummary", job.descriptionSummary.take(1000))
+        put("sourceName", job.sourceName.take(100))
+        put("sourceUrl", job.sourceUrl.take(400))
+        put("freshnessStatus", job.freshnessStatus.name)
     }
 }

@@ -3,12 +3,12 @@ package com.example.ui.viewmodel
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.data.ai.AI_FIREBASE_NOTICE
 import com.example.data.ai.AiChatMessage
 import com.example.data.ai.AiInterviewFeedback
 import com.example.data.ai.AiReflectionResponse
 import com.example.data.ai.AiRepository
 import com.example.data.ai.AiResumeSuggestion
+import com.example.data.repository.AuthRequiredException
 import com.example.data.repository.CareerHubRepository
 import com.example.data.resume.ResumeFileManager
 import com.example.model.CandidateProfile
@@ -39,7 +39,8 @@ data class InterviewPracticeUiState(
     val turns: List<InterviewTurn> = emptyList(),
     val isFinished: Boolean = false,
     val finalSummary: String = "",
-    val isGenerating: Boolean = false
+    val isGenerating: Boolean = false,
+    val errorMessage: String? = null
 )
 
 class AssistantViewModel(
@@ -47,6 +48,8 @@ class AssistantViewModel(
     private val aiRepository: AiRepository,
     private val resumeFileManager: ResumeFileManager
 ) : ViewModel() {
+
+    val aiStatusNotice: String = aiRepository.statusNotice
 
     val resumeDocuments: StateFlow<List<ResumeDocumentItem>> = repository.resumeDocumentsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -78,11 +81,41 @@ class AssistantViewModel(
     private val _resumeSuggestions = MutableStateFlow<List<AiResumeSuggestion>>(emptyList())
     val resumeSuggestions: StateFlow<List<AiResumeSuggestion>> = _resumeSuggestions.asStateFlow()
 
+    private val _isSuggestionsLoading = MutableStateFlow(false)
+    val isSuggestionsLoading: StateFlow<Boolean> = _isSuggestionsLoading.asStateFlow()
+
+    private val _suggestionsError = MutableStateFlow<String?>(null)
+    val suggestionsError: StateFlow<String?> = _suggestionsError.asStateFlow()
+
     private val _reflectionResult = MutableStateFlow<AiReflectionResponse?>(null)
     val reflectionResult: StateFlow<AiReflectionResponse?> = _reflectionResult.asStateFlow()
 
     private val _isReflectionLoading = MutableStateFlow(false)
     val isReflectionLoading: StateFlow<Boolean> = _isReflectionLoading.asStateFlow()
+
+    private val _reflectionError = MutableStateFlow<String?>(null)
+    val reflectionError: StateFlow<String?> = _reflectionError.asStateFlow()
+
+    private val _authRequiredEvent = MutableStateFlow(false)
+    val authRequiredEvent: StateFlow<Boolean> = _authRequiredEvent.asStateFlow()
+
+    private val _actionErrorMessage = MutableStateFlow<String?>(null)
+    val actionErrorMessage: StateFlow<String?> = _actionErrorMessage.asStateFlow()
+
+    fun consumeAuthRequiredEvent() {
+        _authRequiredEvent.value = false
+    }
+
+    fun clearActionError() {
+        _actionErrorMessage.value = null
+    }
+
+    private fun handlePersistFailure(err: Throwable) {
+        if (err is AuthRequiredException) {
+            _authRequiredEvent.value = true
+        }
+        _actionErrorMessage.value = err.localizedMessage ?: "Falha ao salvar alteracao."
+    }
 
     fun sendChatMessage(
         prompt: String,
@@ -99,8 +132,23 @@ class AssistantViewModel(
         _messages.value = _messages.value + userMsg
         viewModelScope.launch {
             _isChatLoading.value = true
-            val reply = aiRepository.answerCareerQuestion(prompt, profile, focusedJob, availableJobs)
-            _messages.value = _messages.value + reply
+            aiRepository.answerCareerQuestion(
+                question = prompt,
+                profile = profile,
+                focusedJob = focusedJob,
+                availableJobs = availableJobs,
+                consentGranted = profile.aiConsentGranted
+            ).fold(
+                onSuccess = { reply -> _messages.value = _messages.value + reply },
+                onFailure = { err ->
+                    _messages.value = _messages.value + AiChatMessage(
+                        id = "err_${System.currentTimeMillis()}",
+                        isUser = false,
+                        text = err.localizedMessage ?: "Falha ao consultar o servico de IA. Tente novamente.",
+                        isError = true
+                    )
+                }
+            )
             _isChatLoading.value = false
         }
     }
@@ -115,12 +163,30 @@ class AssistantViewModel(
                 selectedJob = job,
                 mode = mode,
                 isActive = true,
-                isGenerating = true
+                isGenerating = true,
+                errorMessage = null
             )
-            val q = aiRepository.generateInterviewQuestion(job, profile, mode, 0)
-            _interviewState.value = _interviewState.value.copy(
-                currentQuestion = q,
-                isGenerating = false
+            aiRepository.generateInterviewQuestion(
+                job = job,
+                profile = profile,
+                mode = mode,
+                turnIndex = 0,
+                consentGranted = profile.aiConsentGranted
+            ).fold(
+                onSuccess = { q ->
+                    _interviewState.value = _interviewState.value.copy(
+                        currentQuestion = q,
+                        isGenerating = false,
+                        errorMessage = null
+                    )
+                },
+                onFailure = { err ->
+                    _interviewState.value = _interviewState.value.copy(
+                        isActive = false,
+                        isGenerating = false,
+                        errorMessage = err.localizedMessage ?: "Nao foi possivel gerar pergunta de entrevista."
+                    )
+                }
             )
         }
     }
@@ -130,20 +196,55 @@ class AssistantViewModel(
         val job = current.selectedJob ?: return
         if (answer.isBlank()) return
         viewModelScope.launch {
-            _interviewState.value = current.copy(isGenerating = true)
-            val fb = aiRepository.evaluateInterviewAnswer(job, current.currentQuestion, answer, current.mode)
-            val turn = InterviewTurn(
+            _interviewState.value = current.copy(isGenerating = true, errorMessage = null)
+            val fbRes = aiRepository.evaluateInterviewAnswer(
+                job = job,
                 question = current.currentQuestion,
-                answer = answer.trim(),
-                feedback = "${fb.clarityNote} ${fb.requirementAlignmentNote}"
+                answer = answer,
+                mode = current.mode,
+                consentGranted = profile.aiConsentGranted
             )
-            val updatedTurns = current.turns + turn
-            val nextQ = aiRepository.generateInterviewQuestion(job, profile, current.mode, updatedTurns.size)
-            _interviewState.value = current.copy(
-                turns = updatedTurns,
-                lastFeedback = fb,
-                currentQuestion = nextQ,
-                isGenerating = false
+            fbRes.fold(
+                onSuccess = { fb ->
+                    val turn = InterviewTurn(
+                        question = current.currentQuestion,
+                        answer = answer.trim(),
+                        feedback = "${fb.clarityNote} ${fb.requirementAlignmentNote}"
+                    )
+                    val updatedTurns = current.turns + turn
+                    val nextQ = aiRepository.generateInterviewQuestion(
+                        job = job,
+                        profile = profile,
+                        mode = current.mode,
+                        turnIndex = updatedTurns.size,
+                        consentGranted = profile.aiConsentGranted
+                    )
+                    nextQ.fold(
+                        onSuccess = { q ->
+                            _interviewState.value = current.copy(
+                                turns = updatedTurns,
+                                lastFeedback = fb,
+                                currentQuestion = q,
+                                isGenerating = false,
+                                errorMessage = null
+                            )
+                        },
+                        onFailure = { err ->
+                            _interviewState.value = current.copy(
+                                turns = updatedTurns,
+                                lastFeedback = fb,
+                                isGenerating = false,
+                                errorMessage = err.localizedMessage ?: "Falha ao gerar proxima pergunta."
+                            )
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    _interviewState.value = current.copy(
+                        isGenerating = false,
+                        errorMessage = err.localizedMessage ?: "Falha ao avaliar resposta."
+                    )
+                }
             )
         }
     }
@@ -152,30 +253,62 @@ class AssistantViewModel(
         val current = _interviewState.value
         val job = current.selectedJob ?: return
         viewModelScope.launch {
-            _interviewState.value = current.copy(isGenerating = true)
+            _interviewState.value = current.copy(isGenerating = true, errorMessage = null)
             val turn = InterviewTurn(question = current.currentQuestion, skipped = true)
             val updatedTurns = current.turns + turn
-            val nextQ = aiRepository.generateInterviewQuestion(job, profile, current.mode, updatedTurns.size)
-            _interviewState.value = current.copy(
-                turns = updatedTurns,
-                lastFeedback = null,
-                currentQuestion = nextQ,
-                isGenerating = false
+            aiRepository.generateInterviewQuestion(
+                job = job,
+                profile = profile,
+                mode = current.mode,
+                turnIndex = updatedTurns.size,
+                consentGranted = profile.aiConsentGranted
+            ).fold(
+                onSuccess = { nextQ ->
+                    _interviewState.value = current.copy(
+                        turns = updatedTurns,
+                        lastFeedback = null,
+                        currentQuestion = nextQ,
+                        isGenerating = false,
+                        errorMessage = null
+                    )
+                },
+                onFailure = { err ->
+                    _interviewState.value = current.copy(
+                        turns = updatedTurns,
+                        lastFeedback = null,
+                        isGenerating = false,
+                        errorMessage = err.localizedMessage ?: "Falha ao carregar proxima pergunta."
+                    )
+                }
             )
         }
     }
 
-    fun finishInterviewPractice() {
+    fun finishInterviewPractice(consentGranted: Boolean) {
         val current = _interviewState.value
         val job = current.selectedJob ?: return
         viewModelScope.launch {
-            _interviewState.value = current.copy(isGenerating = true)
-            val summary = aiRepository.summarizeInterviewSession(job, current.turns)
-            _interviewState.value = current.copy(
-                isActive = false,
-                isFinished = true,
-                finalSummary = summary,
-                isGenerating = false
+            _interviewState.value = current.copy(isGenerating = true, errorMessage = null)
+            aiRepository.summarizeInterviewSession(
+                job = job,
+                turns = current.turns,
+                consentGranted = consentGranted
+            ).fold(
+                onSuccess = { summary ->
+                    _interviewState.value = current.copy(
+                        isActive = false,
+                        isFinished = true,
+                        finalSummary = summary,
+                        isGenerating = false,
+                        errorMessage = null
+                    )
+                },
+                onFailure = { err ->
+                    _interviewState.value = current.copy(
+                        isGenerating = false,
+                        errorMessage = err.localizedMessage ?: "Falha ao gerar resumo da sessao."
+                    )
+                }
             )
         }
     }
@@ -194,7 +327,7 @@ class AssistantViewModel(
                     summary = current.finalSummary,
                     savedAtMillis = System.currentTimeMillis()
                 )
-            )
+            ).onFailure { handlePersistFailure(it) }
         }
     }
 
@@ -203,41 +336,72 @@ class AssistantViewModel(
     }
 
     fun deleteInterviewSession(id: Long) {
-        viewModelScope.launch { repository.deleteInterviewSession(id) }
+        viewModelScope.launch {
+            repository.deleteInterviewSession(id).onFailure { handlePersistFailure(it) }
+        }
     }
 
-    fun importResumeUri(uri: Uri) {
+    fun importResumeUri(uri: Uri, consentGranted: Boolean) {
         viewModelScope.launch {
             _uploadState.value = ResumeProcessingState.PROCESSING
             _uploadMessage.value = null
             val extracted = resumeFileManager.importResumeFile(uri)
-            _uploadState.value = extracted.state
-            _uploadMessage.value = extracted.errorDetail.ifBlank { null }
-            val docId = repository.insertResumeDocument(
+            if (extracted.state == ResumeProcessingState.INVALID_FORMAT || extracted.state == ResumeProcessingState.RECOVERABLE_ERROR) {
+                _uploadState.value = extracted.state
+                _uploadMessage.value = extracted.errorDetail
+                return@launch
+            }
+            repository.uploadAndInsertResumeDocument(
                 fileName = extracted.fileName,
                 format = extracted.format,
+                mimeType = extracted.mimeType,
+                fileSizeBytes = extracted.fileSizeBytes,
+                rawBytes = extracted.rawBytes,
                 extractedText = extracted.extractedText,
                 state = extracted.state,
-                errorDetail = extracted.errorDetail
+                errorDetail = extracted.errorDetail,
+                consentGranted = consentGranted
+            ).fold(
+                onSuccess = { docId ->
+                    _uploadState.value = extracted.state
+                    _uploadMessage.value = extracted.errorDetail.ifBlank { null }
+                    _lastImportedDocId.value = docId
+                },
+                onFailure = { err ->
+                    _uploadState.value = ResumeProcessingState.RECOVERABLE_ERROR
+                    _uploadMessage.value = err.localizedMessage ?: "Falha ao enviar arquivo para o armazenamento privado."
+                    if (err is AuthRequiredException) {
+                        _authRequiredEvent.value = true
+                    }
+                }
             )
-            _lastImportedDocId.value = docId
         }
     }
 
-    fun createManualResumeDocument(title: String, pastedText: String): Long? {
-        if (pastedText.isBlank()) return null
-        var createdId: Long? = null
+    suspend fun getSignedResumeUrl(storagePath: String): Result<String> =
+        repository.getSignedResumeUrl(storagePath)
+
+    fun createManualResumeDocument(title: String, pastedText: String, onCreated: (Long) -> Unit = {}) {
+        if (pastedText.isBlank()) return
         viewModelScope.launch {
-            createdId = repository.insertResumeDocument(
+            repository.uploadAndInsertResumeDocument(
                 fileName = title.ifBlank { "Curriculo colado manualmente" },
                 format = "TEXTO",
+                mimeType = "",
+                fileSizeBytes = pastedText.toByteArray().size.toLong(),
+                rawBytes = null,
                 extractedText = pastedText.trim(),
-                state = ResumeProcessingState.NEEDS_REVIEW
+                state = ResumeProcessingState.NEEDS_REVIEW,
+                consentGranted = false
+            ).fold(
+                onSuccess = { createdId ->
+                    _lastImportedDocId.value = createdId
+                    _uploadState.value = ResumeProcessingState.NEEDS_REVIEW
+                    onCreated(createdId)
+                },
+                onFailure = { handlePersistFailure(it) }
             )
-            _lastImportedDocId.value = createdId
-            _uploadState.value = ResumeProcessingState.NEEDS_REVIEW
         }
-        return createdId
     }
 
     fun clearUploadStatus() {
@@ -251,23 +415,29 @@ class AssistantViewModel(
 
     fun saveResumeVersion(version: ResumeVersionItem) {
         viewModelScope.launch {
-            repository.upsertResumeVersion(version)
+            repository.upsertResumeVersion(version).onFailure { handlePersistFailure(it) }
         }
     }
 
     fun createResumeVersionAndThen(version: ResumeVersionItem, onCreated: (Long) -> Unit) {
         viewModelScope.launch {
-            val newId = repository.upsertResumeVersion(version)
-            onCreated(newId)
+            repository.upsertResumeVersion(version).fold(
+                onSuccess = { newId -> onCreated(newId) },
+                onFailure = { handlePersistFailure(it) }
+            )
         }
     }
 
-    fun deleteResumeDocument(id: Long) {
-        viewModelScope.launch { repository.deleteResumeDocument(id) }
+    fun deleteResumeDocument(item: ResumeDocumentItem) {
+        viewModelScope.launch {
+            repository.deleteResumeDocument(item).onFailure { handlePersistFailure(it) }
+        }
     }
 
     fun deleteResumeVersion(id: Long) {
-        viewModelScope.launch { repository.deleteResumeVersion(id) }
+        viewModelScope.launch {
+            repository.deleteResumeVersion(id).onFailure { handlePersistFailure(it) }
+        }
     }
 
     fun requestResumeSuggestions(
@@ -277,12 +447,27 @@ class AssistantViewModel(
         language: ResumeLanguage
     ) {
         viewModelScope.launch {
-            _resumeSuggestions.value = aiRepository.generateResumeSuggestions(sections, targetJob, profile, language)
+            _isSuggestionsLoading.value = true
+            _suggestionsError.value = null
+            aiRepository.generateResumeSuggestions(
+                sections = sections,
+                targetJob = targetJob,
+                profile = profile,
+                language = language,
+                consentGranted = profile.aiConsentGranted
+            ).fold(
+                onSuccess = { _resumeSuggestions.value = it },
+                onFailure = { err ->
+                    _suggestionsError.value = err.localizedMessage ?: "Nao foi possivel gerar sugestoes."
+                }
+            )
+            _isSuggestionsLoading.value = false
         }
     }
 
     fun clearResumeSuggestions() {
         _resumeSuggestions.value = emptyList()
+        _suggestionsError.value = null
     }
 
     suspend fun exportPdfToUri(uri: Uri, sections: ResumeSections): Result<Unit> =
@@ -304,14 +489,24 @@ class AssistantViewModel(
     ) {
         viewModelScope.launch {
             _isReflectionLoading.value = true
-            _reflectionResult.value = aiRepository.generatePostApplicationReflection(application, job, profile)
+            _reflectionError.value = null
+            aiRepository.generatePostApplicationReflection(
+                application = application,
+                job = job,
+                profile = profile,
+                consentGranted = profile.aiConsentGranted
+            ).fold(
+                onSuccess = { _reflectionResult.value = it },
+                onFailure = { err ->
+                    _reflectionError.value = err.localizedMessage ?: "Falha ao gerar reflexao contextual."
+                }
+            )
             _isReflectionLoading.value = false
         }
     }
 
     fun clearReflection() {
         _reflectionResult.value = null
+        _reflectionError.value = null
     }
-
-    val firebaseNoticeText: String = AI_FIREBASE_NOTICE
 }

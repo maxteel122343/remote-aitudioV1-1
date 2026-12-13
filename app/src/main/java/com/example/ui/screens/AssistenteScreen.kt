@@ -44,15 +44,15 @@ import com.example.data.ai.AiChatMessage
 import com.example.model.CandidateProfile
 import com.example.model.Job
 import com.example.model.SearchFilters
+import com.example.ui.components.AiServiceNoticeBanner
 import com.example.ui.components.CareerHubCard
-import com.example.ui.components.FirebaseAiNoticeBanner
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AssistenteScreen(
     messages: List<AiChatMessage>,
     isLoading: Boolean,
-    firebaseNotice: String,
+    aiNotice: String,
     profile: CandidateProfile,
     availableJobs: List<Job>,
     onGrantAiConsent: (Boolean) -> Unit,
@@ -88,7 +88,7 @@ fun AssistenteScreen(
                 }
             }
             Spacer(Modifier.height(6.dp))
-            FirebaseAiNoticeBanner(text = firebaseNotice)
+            AiServiceNoticeBanner(text = aiNotice)
         }
 
         if (!profile.aiConsentGranted) {
@@ -184,19 +184,33 @@ fun AssistenteScreen(
                 }
             } else {
                 items(messages, key = { it.id }) { msg ->
-                    val bg = if (msg.isUser) {
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                    } else {
-                        MaterialTheme.colorScheme.surface
+                    val bg = when {
+                        msg.isError -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
+                        msg.isUser -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                        else -> MaterialTheme.colorScheme.surface
                     }
                     CareerHubCard(containerColor = bg) {
                         Text(
-                            text = if (msg.isUser) "Voce" else "Assistente CareerHub",
+                            text = when {
+                                msg.isError -> "Erro no servico de IA"
+                                msg.isUser -> "Voce"
+                                else -> "Assistente CareerHub"
+                            },
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
+                            color = if (msg.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(msg.text, style = MaterialTheme.typography.bodyMedium)
+
+                        if (msg.isError) {
+                            val lastUserPrompt = messages.lastOrNull { it.isUser }?.text
+                            if (!lastUserPrompt.isNullOrBlank()) {
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedButton(onClick = { onSendMessage(lastUserPrompt, focusedJob) }) {
+                                    Text("Tentar novamente")
+                                }
+                            }
+                        }
 
                         msg.proposedFilters?.let { filters ->
                             Spacer(Modifier.height(8.dp))

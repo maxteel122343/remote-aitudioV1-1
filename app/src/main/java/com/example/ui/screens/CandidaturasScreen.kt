@@ -210,6 +210,7 @@ fun CandidaturasScreen(
         var interviewDt by remember(app.id) { mutableStateOf(app.interviewDateTime) }
         var interviewTz by remember(app.id) { mutableStateOf(app.interviewTimezone) }
         var interviewLink by remember(app.id) { mutableStateOf(app.interviewLink) }
+        var interviewNotes by remember(app.id) { mutableStateOf(app.interviewNotes) }
         var interviewReminder by remember(app.id) { mutableStateOf(app.interviewReminderEnabled) }
         var closedReason by remember(app.id) { mutableStateOf(app.closedReason) }
 
@@ -271,6 +272,14 @@ fun CandidaturasScreen(
                             label = { Text("Link externo da entrevista (opcional)") },
                             modifier = Modifier.fillMaxWidth()
                         )
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedTextField(
+                            value = interviewNotes,
+                            onValueChange = { interviewNotes = it },
+                            label = { Text("Notas de preparacao para entrevista (opcional)") },
+                            modifier = Modifier.fillMaxWidth(),
+                            minLines = 2
+                        )
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(checked = interviewReminder, onCheckedChange = { interviewReminder = it })
                             Text("Criar lembrete interno no CareerHub")
@@ -315,6 +324,7 @@ fun CandidaturasScreen(
                                     interviewDateTime = interviewDt,
                                     interviewTimezone = interviewTz,
                                     interviewLink = interviewLink,
+                                    interviewNotes = interviewNotes,
                                     interviewReminderEnabled = interviewReminder,
                                     closedReason = closedReason
                                 )
