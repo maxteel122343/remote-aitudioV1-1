@@ -90,7 +90,15 @@ export function JobCard({ evaluation, isSaved, onOpenDetail, onToggleSave }: Job
       </p>
 
       <div className="row-between">
-        <span className="small-note">Fonte: {job.sourceName}</span>
+        <a
+          href={job.sourceUrl}
+          target="_blank"
+          rel="noreferrer"
+          className="small-note"
+          style={{ textDecoration: 'none' }}
+        >
+          Fonte: {job.sourceName}
+        </a>
         <button type="button" className="btn btn-ghost btn-sm" onClick={() => onOpenDetail(job)}>
           Ver detalhes
         </button>
