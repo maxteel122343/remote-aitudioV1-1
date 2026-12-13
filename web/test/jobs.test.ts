@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import handler from './jobs.ts';
+import handler from '../api/jobs.ts';
 
 const ALLOWED_ORIGIN = 'https://careerhub-v1.vercel.app';
 
