@@ -19,14 +19,10 @@ export interface CatalogAssets {
 }
 
 let cachedAssets: CatalogAssets | null = null;
-const JOBS_PROXY_URL = String(import.meta.env.VITE_AI_ENDPOINT_URL ?? '').trim().replace(/\/+$/, '');
+const JOBS_PROXY_URL = '/api/jobs';
 
 async function fetchWorkerJobFeed<T>(source: 'himalayas' | 'jobicy' | 'remoteok'): Promise<T> {
-  if (!JOBS_PROXY_URL.startsWith('https://')) {
-    throw new Error('Endpoint do proxy de vagas nao configurado.');
-  }
-
-  const response = await fetch(`${JOBS_PROXY_URL}/api/jobs/${source}`, {
+  const response = await fetch(`${JOBS_PROXY_URL}?source=${source}`, {
     headers: { Accept: 'application/json' },
   });
   if (!response.ok) {

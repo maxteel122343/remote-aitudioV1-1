@@ -343,57 +343,6 @@ function requireConsentFlag(consentGranted: unknown, headers: Record<string, str
   return null;
 }
 
-async function fetchJobFeedJson(url: string, cacheTtl: number): Promise<unknown> {
-  const init: RequestInit & { cf: { cacheEverything: boolean; cacheTtl: number } } = {
-    headers: { Accept: 'application/json' },
-    cf: { cacheEverything: true, cacheTtl },
-  };
-  const response = await fetch(url, init);
-  if (!response.ok) {
-    throw new Error(`Job feed returned HTTP ${response.status}.`);
-  }
-  return response.json();
-}
-
-async function fetchHimalayasFeed(): Promise<{ jobs: Record<string, unknown>[] }> {
-  const jobs: Record<string, unknown>[] = [];
-  let cursor = '';
-  const maxPages = 5;
-
-  for (let page = 0; page < maxPages; page++) {
-    const url = new URL('https://himalayas.app/jobs/api');
-    url.searchParams.set('limit', '20');
-    if (cursor) url.searchParams.set('cursor', cursor);
-
-    const payload = await fetchJobFeedJson(url.toString(), 7200);
-    if (!isPlainObject(payload) || !Array.isArray(payload.jobs)) {
-      throw new Error('Himalayas returned an invalid feed.');
-    }
-    jobs.push(...payload.jobs.filter(isPlainObject));
-
-    if (typeof payload.nextCursor !== 'string' || !payload.nextCursor) break;
-    cursor = payload.nextCursor;
-  }
-
-  return { jobs };
-}
-
-async function fetchJobicyFeed(): Promise<Record<string, unknown>> {
-  const payload = await fetchJobFeedJson('https://jobicy.com/api/jobs?count=100&geo=latam', 600);
-  if (!isPlainObject(payload) || !Array.isArray(payload.jobs)) {
-    throw new Error('Jobicy returned an invalid feed.');
-  }
-  return payload;
-}
-
-async function fetchRemoteOkFeed(): Promise<Record<string, unknown>[]> {
-  const payload = await fetchJobFeedJson('https://remoteok.com/api', 600);
-  if (!Array.isArray(payload)) {
-    throw new Error('Remote OK returned an invalid feed.');
-  }
-  return payload.filter(isPlainObject);
-}
-
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const cors = evaluateCors(request, env);
@@ -428,33 +377,6 @@ export default {
         200,
         headers
       );
-    }
-
-    if (request.method === 'GET' && path.startsWith('/api/jobs/')) {
-      try {
-        let payload: unknown;
-        if (path === '/api/jobs/himalayas') {
-          payload = await fetchHimalayasFeed();
-        } else if (path === '/api/jobs/jobicy') {
-          payload = await fetchJobicyFeed();
-        } else if (path === '/api/jobs/remoteok') {
-          payload = await fetchRemoteOkFeed();
-        } else {
-          return jsonResponse({ error: 'Fonte de vagas nao encontrada.', code: 'NOT_FOUND' }, 404, headers);
-        }
-        return jsonResponse(payload, 200, { ...headers, 'Cache-Control': 'public, max-age=300' });
-      } catch (error) {
-        console.error(
-          'Job feed upstream failed',
-          path,
-          error instanceof Error ? error.message : 'Unknown upstream error.',
-        );
-        return jsonResponse(
-          { error: 'Nao foi possivel consultar esta fonte de vagas.', code: 'JOB_SOURCE_UNAVAILABLE' },
-          502,
-          headers,
-        );
-      }
     }
 
     if (request.method !== 'POST') {
