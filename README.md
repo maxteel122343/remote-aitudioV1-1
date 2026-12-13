@@ -14,8 +14,10 @@ Aplicacao multi-alvo (**Android Kotlin / Jetpack Compose** e **Web React / TypeS
   - `0003_account_deletion_rpc.sql`: funcoes `export_my_careerhub_data()` e `delete_my_careerhub_data()`.
   - `0004_job_expiration_and_rls_hardening.sql`: colunas `expires_at`, `closed_at` e `last_check_status` em `public.jobs`, bloqueio explicito de escrita em tabelas de catalogo para `anon`/`authenticated`, `SET search_path = public, auth` nas funcoes e profundidade estrita de pasta (`<uid>/<arquivo>`) no bucket `resumes`.
   - `tests/rls_verification.mjs`: verificacao estatica de schema/RLS/storage e teste automatizado ao vivo entre dois usuarios (`LIVE_RLS_TEST=1`).
-- **Endpoint Server-Side de IA (`worker/`)**: Cloudflare Worker (`src/index.ts`, `src/aiPrompts.ts`, `src/resumeExtractor.ts`, `wrangler.toml`) expondo `/api/health`, `/api/resume/extract`, `/api/ai/chat`, `/api/ai/interview/question`, `/api/ai/interview/evaluate`, `/api/ai/interview/summarize`, `/api/ai/resume/suggest` e `/api/ai/reflection`.
-  - Exige JWT Supabase valido (`Authorization: Bearer <token>` validado em `SUPABASE_URL/auth/v1/user`), deriva `userId` exclusivamente do token, exige `consentGranted === true` no servidor em todas as rotas de IA e extracao de curriculo, valida MIME + magic bytes (`%PDF-`, assinatura ZIP + `word/document.xml` com protecao contra zip bomb), aplica rate limiting distribuido via binding `RATE_LIMITER` da Cloudflare e restringe CORS a `ALLOWED_ORIGINS`.
+- **Cloudflare Worker (`worker/`)**: expõe feeds públicos de vagas em `/api/jobs/himalayas`, `/api/jobs/jobicy` e `/api/jobs/remoteok`; a API Himalayas é paginada no servidor para evitar CORS no navegador. As rotas de vagas usam destinos upstream fixos, cache na borda e CORS restrito. O mesmo Worker expõe `/api/health`, `/api/resume/extract`, `/api/ai/chat`, `/api/ai/interview/question`, `/api/ai/interview/evaluate`, `/api/ai/interview/summarize`, `/api/ai/resume/suggest` e `/api/ai/reflection`.
+  - As rotas `/api/jobs/*` são públicas e somente leitura. As fontes Jobicy e Remote OK são creditadas com links diretos nos cards; todas as vagas de agregadores permanecem `UNCONFIRMED`.
+  - As rotas de IA e extração continuam exigindo JWT Supabase válido (`Authorization: Bearer <token>` validado em `SUPABASE_URL/auth/v1/user`), derivam `userId` exclusivamente do token, exigem `consentGranted === true`, validam MIME + magic bytes e aplicam rate limiting distribuído via binding `RATE_LIMITER`.
+  - O CORS de todas as rotas continua restrito a `ALLOWED_ORIGINS`.
 
 ---
 

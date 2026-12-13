@@ -3,7 +3,9 @@ import {
   isValidHttpUrl,
   parseGreenhouseBoardJobs,
   parseHimalayasJobs,
+  parseJobicyJobs,
   parseLeverPostingsJobs,
+  parseRemoteOkJobs,
   parseRemotiveJobs,
   parseSupabaseCatalogJobs,
 } from '../domain/jobFreshness.ts';
@@ -17,6 +19,21 @@ export interface CatalogAssets {
 }
 
 let cachedAssets: CatalogAssets | null = null;
+const JOBS_PROXY_URL = String(import.meta.env.VITE_AI_ENDPOINT_URL ?? '').trim().replace(/\/+$/, '');
+
+async function fetchWorkerJobFeed<T>(source: 'himalayas' | 'jobicy' | 'remoteok'): Promise<T> {
+  if (!JOBS_PROXY_URL.startsWith('https://')) {
+    throw new Error('Endpoint do proxy de vagas nao configurado.');
+  }
+
+  const response = await fetch(`${JOBS_PROXY_URL}/api/jobs/${source}`, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!response.ok) {
+    throw new Error(`Fonte ${source} indisponivel (HTTP ${response.status}).`);
+  }
+  return (await response.json()) as T;
+}
 
 export async function loadCatalogAssets(): Promise<CatalogAssets> {
   if (cachedAssets) return cachedAssets;
@@ -106,17 +123,17 @@ export async function fetchAllLiveJobs(companies: CompanyProfile[]): Promise<Liv
   const now = Date.now();
   const warnings: string[] = [];
 
-  const [catalogResult, officialResult, remotiveResult, himalayasResult] = await Promise.allSettled([
+  const [catalogResult, officialResult, remotiveResult, himalayasResult, jobicyResult, remoteOkResult] =
+    await Promise.allSettled([
     fetchCatalogJobsRows(),
     fetchRegisteredOfficialAtsJobs(now, companyLookup),
     fetch('https://remotive.com/api/remote-jobs?limit=60').then(async (res) => {
       if (!res.ok) throw new Error(`Remotive HTTP ${res.status}`);
       return (await res.json()) as { jobs?: Array<Record<string, unknown>> };
     }),
-    fetch('https://himalayas.app/jobs/api?limit=40').then(async (res) => {
-      if (!res.ok) throw new Error(`Himalayas HTTP ${res.status}`);
-      return (await res.json()) as { jobs?: Array<Record<string, unknown>> };
-    }),
+    fetchWorkerJobFeed<{ jobs?: Array<Record<string, unknown>> }>('himalayas'),
+    fetchWorkerJobFeed<{ jobs?: Array<Record<string, unknown>> }>('jobicy'),
+    fetchWorkerJobFeed<Array<Record<string, unknown>>>('remoteok'),
   ]);
 
   const collected: Job[] = [];
@@ -147,6 +164,16 @@ export async function fetchAllLiveJobs(companies: CompanyProfile[]): Promise<Liv
     collected.push(...parseHimalayasJobs(himalayasResult.value, now, companyLookup));
   } else {
     warnings.push('Falha ao consultar Himalayas API.');
+  }
+  if (jobicyResult.status === 'fulfilled') {
+    collected.push(...parseJobicyJobs(jobicyResult.value, now, companyLookup));
+  } else {
+    warnings.push('Falha ao consultar Jobicy API.');
+  }
+  if (remoteOkResult.status === 'fulfilled') {
+    collected.push(...parseRemoteOkJobs(remoteOkResult.value, now, companyLookup));
+  } else {
+    warnings.push('Falha ao consultar Remote OK API.');
   }
 
   if (collected.length === 0 && warnings.length >= 2) {

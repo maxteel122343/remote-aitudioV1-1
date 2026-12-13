@@ -5,8 +5,10 @@ import {
   isValidHttpUrl,
   parseGreenhouseBoardJobs,
   parseLeverPostingsJobs,
+  parseJobicyJobs,
   parseRemotiveJobs,
   parseHimalayasJobs,
+  parseRemoteOkJobs,
   parseSupabaseCatalogJobs,
   deduplicateJobs,
 } from './jobFreshness.ts';
@@ -211,6 +213,76 @@ describe('Web Job Freshness & Official Verification Rules', () => {
     assert.equal(lever.length, 1);
     assert.equal(lever[0].freshnessStatus, 'ACTIVE_CONFIRMED');
     assert.match(lever[0].sourceName, /Lever ATS oficial/);
+  });
+
+  it('parses Jobicy listings, preserves attribution, and marks expired listings closed', () => {
+    const jobs = parseJobicyJobs(
+      {
+        jobs: [
+          {
+            id: 501,
+            jobTitle: 'Senior React Engineer',
+            companyName: 'LatamCo',
+            url: 'https://jobicy.com/jobs/501',
+            jobGeo: 'Brazil',
+            jobIndustry: ['Engineering'],
+            jobTypeSlugs: ['full-time'],
+            jobLevel: 'Senior',
+            jobDescription: '<p>Build React and TypeScript products.</p>',
+            pubDate: new Date(NOW - DAY_MS).toISOString(),
+            expiryDate: new Date(NOW + 7 * DAY_MS).toISOString(),
+            salaryMin: 100000,
+            salaryMax: 120000,
+            salaryCurrency: 'USD',
+            salaryPeriod: 'yearly',
+          },
+          {
+            id: 502,
+            jobTitle: 'Expired Engineer',
+            companyName: 'LatamCo',
+            url: 'https://jobicy.com/jobs/502',
+            expiryDate: new Date(NOW - DAY_MS).toISOString(),
+          },
+        ],
+      },
+      NOW,
+      new Map(),
+    );
+
+    assert.equal(jobs.length, 2);
+    assert.equal(jobs[0].freshnessStatus, 'UNCONFIRMED');
+    assert.equal(jobs[0].sourceUrl, 'https://jobicy.com/jobs/501');
+    assert.equal(jobs[0].contractType, 'Tempo integral');
+    assert.equal(jobs[0].salaryDisplay, 'USD 100000 - 120000 / yearly');
+    assert.equal(jobs[1].freshnessStatus, 'CLOSED');
+  });
+
+  it('parses Remote OK listings while skipping the API attribution metadata row', () => {
+    const jobs = parseRemoteOkJobs(
+      [
+        { legal: 'Please credit Remote OK.' },
+        {
+          id: 'remote-123',
+          position: 'Remote React Engineer',
+          company: 'RemoteCo',
+          url: 'https://remoteok.com/remote-jobs/remote-react-engineer-remote-co-123',
+          location: 'US Only',
+          tags: ['react', 'typescript'],
+          description: '<p>Build React applications.</p>',
+          date: '2026-12-09T10:00:00Z',
+          salary_min: 100000,
+          salary_max: 120000,
+        },
+      ],
+      NOW,
+      new Map(),
+    );
+
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].freshnessStatus, 'UNCONFIRMED');
+    assert.equal(jobs[0].sourceName, 'Remote OK API (agregador - sem confirmacao oficial)');
+    assert.equal(jobs[0].eligibilityDisplay, 'US Only');
+    assert.equal(jobs[0].sourceUrl, jobs[0].applyUrl);
   });
 });
 

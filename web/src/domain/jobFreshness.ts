@@ -293,6 +293,171 @@ export function parseHimalayasJobs(
   return out;
 }
 
+export function parseJobicyJobs(
+  payload: { jobs?: Array<Record<string, unknown>> },
+  nowMillis: number,
+  companyLookup: Map<string, CompanyProfile>,
+): Job[] {
+  const arr = Array.isArray(payload.jobs) ? payload.jobs : [];
+  const out: Job[] = [];
+
+  for (let i = 0; i < arr.length; i++) {
+    const obj = arr[i];
+    const title = String(obj.jobTitle ?? '').trim();
+    const company = String(obj.companyName ?? '').trim();
+    const url = String(obj.url ?? '').trim();
+    if (!title || !company || !isValidHttpUrl(url)) continue;
+
+    const publishedAtMillis = parseIsoMillis(String(obj.pubDate ?? ''));
+    const expiresAtMillis = parseIsoMillis(String(obj.expiryDate ?? ''));
+    const eligibleRegion = String(obj.jobGeo ?? '').trim();
+    const rawDescription = stripHtml(String(obj.jobDescription ?? obj.jobExcerpt ?? ''));
+    const jobTypes = Array.isArray(obj.jobTypeSlugs)
+      ? obj.jobTypeSlugs
+      : Array.isArray(obj.jobType)
+        ? obj.jobType
+        : [];
+    const industries = Array.isArray(obj.jobIndustry)
+      ? obj.jobIndustry.map((value) => String(value).trim()).filter(Boolean)
+      : [];
+    const salaryMin = Number(obj.salaryMin);
+    const salaryMax = Number(obj.salaryMax);
+    const currency = String(obj.salaryCurrency ?? 'USD').trim() || 'USD';
+    const salaryPeriod = String(obj.salaryPeriod ?? '').trim();
+    let salaryDisplay = 'Nao informado';
+    if (Number.isFinite(salaryMin) && salaryMin > 0 && Number.isFinite(salaryMax) && salaryMax > 0) {
+      salaryDisplay = `${currency} ${Math.round(salaryMin)} - ${Math.round(salaryMax)}${salaryPeriod ? ` / ${salaryPeriod}` : ''}`;
+    } else if (Number.isFinite(salaryMin) && salaryMin > 0) {
+      salaryDisplay = `${currency} ${Math.round(salaryMin)}+${salaryPeriod ? ` / ${salaryPeriod}` : ''}`;
+    }
+
+    const freshnessStatus = evaluateFreshness(
+      {
+        sourceKind: 'AGGREGATOR',
+        officialOpenConfirmed: false,
+        isExplicitlyClosed: false,
+        verifiedAtMillis: null,
+        publishedAtMillis,
+        expiresAtMillis,
+        applyUrl: url,
+        sourceUrl: url,
+      },
+      nowMillis,
+    );
+
+    out.push({
+      id: `jobicy_${String(obj.id ?? i)}`,
+      title,
+      company,
+      companySlug: companyLookup.get(company.toLowerCase())?.slug ?? null,
+      descriptionSummary:
+        (rawDescription.length > 520 ? `${rawDescription.slice(0, 520)}...` : rawDescription) ||
+        'Descricao detalhada disponivel no link da fonte.',
+      requirements: extractRequirements(rawDescription),
+      workMode: 'Remoto (conforme anuncio)',
+      contractType: mapContractType(String(jobTypes[0] ?? '')),
+      seniority: String(obj.jobLevel ?? '').trim() || inferSeniority(title),
+      eligibleRegions: eligibleRegion ? [eligibleRegion] : [],
+      eligibilityDisplay: eligibleRegion || 'Nao informado',
+      languageRequirement: inferLanguage(rawDescription, eligibleRegion),
+      timezoneRequirement: inferTimezone(rawDescription, eligibleRegion),
+      skills: industries,
+      salaryDisplay,
+      salarySource: salaryDisplay === 'Nao informado' ? 'Nao informado' : 'Jobicy (anuncio original)',
+      applyUrl: url,
+      sourceName: 'Jobicy API (agregador - sem confirmacao oficial)',
+      sourceUrl: url,
+      additionalSources: [],
+      publishedAtMillis,
+      verifiedAtMillis: null,
+      expiresAtMillis,
+      officialOpenConfirmed: false,
+      freshnessStatus,
+      dedupKey: buildDedupKey(url, company, title),
+    });
+  }
+
+  return out;
+}
+
+export function parseRemoteOkJobs(
+  payload: Array<Record<string, unknown>>,
+  nowMillis: number,
+  companyLookup: Map<string, CompanyProfile>,
+): Job[] {
+  const out: Job[] = [];
+
+  for (const obj of payload) {
+    const title = String(obj.position ?? '').trim();
+    const company = String(obj.company ?? '').trim();
+    const url = String(obj.url ?? obj.apply_url ?? '').trim();
+    if (!title || !company || !isValidHttpUrl(url)) continue;
+
+    const location = String(obj.location ?? '').trim();
+    const eligibleRegions = location
+      ? location.split(/[,/;]/).map((region) => region.trim()).filter(Boolean)
+      : [];
+    const publishedAtMillis = parseIsoMillis(String(obj.date ?? ''));
+    const description = stripHtml(String(obj.description ?? ''));
+    const tags = Array.isArray(obj.tags)
+      ? obj.tags.map((tag) => String(tag).trim()).filter(Boolean).slice(0, 8)
+      : [];
+    const salaryMin = Number(obj.salary_min);
+    const salaryMax = Number(obj.salary_max);
+    let salaryDisplay = 'Nao informado';
+    if (Number.isFinite(salaryMin) && salaryMin > 0 && Number.isFinite(salaryMax) && salaryMax > 0) {
+      salaryDisplay = `${Math.round(salaryMin)} - ${Math.round(salaryMax)}`;
+    } else if (Number.isFinite(salaryMin) && salaryMin > 0) {
+      salaryDisplay = `${Math.round(salaryMin)}+`;
+    }
+
+    const freshnessStatus = evaluateFreshness(
+      {
+        sourceKind: 'AGGREGATOR',
+        officialOpenConfirmed: false,
+        isExplicitlyClosed: false,
+        verifiedAtMillis: null,
+        publishedAtMillis,
+        applyUrl: url,
+        sourceUrl: url,
+      },
+      nowMillis,
+    );
+
+    out.push({
+      id: `remoteok_${String(obj.id ?? buildDedupKey(url, company, title))}`,
+      title,
+      company,
+      companySlug: companyLookup.get(company.toLowerCase())?.slug ?? null,
+      descriptionSummary:
+        (description.length > 520 ? `${description.slice(0, 520)}...` : description) ||
+        'Descricao detalhada disponivel no link da fonte.',
+      requirements: extractRequirements(description),
+      workMode: 'Remoto (conforme anuncio)',
+      contractType: 'Nao informado',
+      seniority: inferSeniority(title),
+      eligibleRegions,
+      eligibilityDisplay: location || 'Nao informado',
+      languageRequirement: inferLanguage(description, location),
+      timezoneRequirement: inferTimezone(description, location),
+      skills: tags.length > 0 ? tags : inferTechSkills(`${title} ${description}`),
+      salaryDisplay,
+      salarySource: salaryDisplay === 'Nao informado' ? 'Nao informado' : 'Remote OK (anuncio original)',
+      applyUrl: url,
+      sourceName: 'Remote OK API (agregador - sem confirmacao oficial)',
+      sourceUrl: url,
+      additionalSources: [],
+      publishedAtMillis,
+      verifiedAtMillis: null,
+      officialOpenConfirmed: false,
+      freshnessStatus,
+      dedupKey: buildDedupKey(url, company, title),
+    });
+  }
+
+  return out;
+}
+
 export function parseGreenhouseBoardJobs(
   payload: { jobs?: Array<Record<string, unknown>> },
   sourceName: string,

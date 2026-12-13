@@ -88,6 +88,7 @@ export function App() {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [jobsStatus, setJobsStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [jobsError, setJobsError] = useState<string | null>(null);
+  const [jobsWarnings, setJobsWarnings] = useState<string[]>([]);
   const [companies, setCompanies] = useState<CompanyProfile[]>([]);
   const [jobBoards, setJobBoards] = useState<JobBoard[]>([]);
   const [attributionText, setAttributionText] = useState('');
@@ -143,6 +144,7 @@ export function App() {
   const loadJobs = useCallback(async () => {
     setJobsStatus('loading');
     setJobsError(null);
+    setJobsWarnings([]);
     try {
       const assets = await loadCatalogAssets();
       setCompanies(assets.companies);
@@ -151,6 +153,7 @@ export function App() {
 
       const live = await fetchAllLiveJobs(assets.companies);
       setJobs(live.jobs);
+      setJobsWarnings(live.warnings);
       setJobsStatus('ready');
     } catch (err) {
       setJobsError(err instanceof Error ? err.message : 'Erro ao carregar vagas.');
@@ -401,6 +404,12 @@ export function App() {
 
       <main className="main-content">
         <div className="content-container">
+          {jobsWarnings.length > 0 && (
+            <div className="card card-warn stack-sm" role="status">
+              <strong>Algumas fontes de vagas nao responderam</strong>
+              <span className="small-note">{jobsWarnings.join(' ')}</span>
+            </div>
+          )}
           {actionBanner && (
             <div className="card card-warn row-between">
               <span className="small-note">{actionBanner}</span>

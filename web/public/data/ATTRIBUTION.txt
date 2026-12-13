@@ -12,3 +12,6 @@ CareerHub V1 — Atribuicao de Fontes e Licencas
 3. Feeds publicos de vagas remotas (consulta online opcional):
    - Remotive Public API (https://remotive.com/api/remote-jobs)
    - Himalayas Public API (https://himalayas.app/jobs/api)
+   - Jobicy Public Jobs API (https://jobicy.com/api/jobs). Atribuicao e links de vagas apontam para o anuncio da Jobicy, conforme os termos do feed.
+   - Remote OK API (https://remoteok.com/api). Atribuicao e links de vagas apontam para o anuncio da Remote OK, conforme os termos da API.
+   Vagas de agregadores permanecem como nao confirmadas oficialmente; confira disponibilidade e elegibilidade no anuncio original.

@@ -91,6 +91,88 @@ test('CORS rejects unauthorized browser Origin with 403 and omits Allow-Origin',
   assert.equal(data.code, 'CORS_ORIGIN_DENIED');
 });
 
+test('public job feed routes proxy fixed sources, paginate Himalayas, and allow the configured origin', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    requests.push(url);
+    if (url.startsWith('https://himalayas.app/jobs/api')) {
+      const parsed = new URL(url);
+      return new Response(
+        JSON.stringify(
+          parsed.searchParams.has('cursor')
+            ? { jobs: [{ title: 'Second page' }], nextCursor: null }
+            : { jobs: [{ title: 'First page' }], nextCursor: 'next-page' },
+        ),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url === 'https://jobicy.com/api/jobs?count=100&geo=latam') {
+      return new Response(JSON.stringify({ jobs: [{ id: 1 }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url === 'https://remoteok.com/api') {
+      return new Response(JSON.stringify([{ legal: 'Credit Remote OK.' }, { id: 'remote-1' }]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    throw new Error(`Unexpected upstream URL: ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const himalayas = await worker.fetch(
+      new Request('https://worker.test/api/jobs/himalayas', { headers: { Origin: ALLOWED_ORIGIN } }),
+      createBaseEnv(),
+    );
+    assert.equal(himalayas.status, 200);
+    assert.equal(himalayas.headers.get('Access-Control-Allow-Origin'), ALLOWED_ORIGIN);
+    assert.equal(himalayas.headers.get('Cache-Control'), 'public, max-age=300');
+    assert.deepEqual(
+      (await himalayas.json() as { jobs: Array<{ title: string }> }).jobs.map((job) => job.title),
+      ['First page', 'Second page'],
+    );
+    assert.equal(requests.filter((url) => url.startsWith('https://himalayas.app/jobs/api')).length, 2);
+
+    const jobicy = await worker.fetch(
+      new Request('https://worker.test/api/jobs/jobicy', { headers: { Origin: ALLOWED_ORIGIN } }),
+      createBaseEnv(),
+    );
+    assert.equal(jobicy.status, 200);
+    assert.deepEqual((await jobicy.json() as { jobs: unknown[] }).jobs, [{ id: 1 }]);
+
+    const remoteOk = await worker.fetch(
+      new Request('https://worker.test/api/jobs/remoteok', { headers: { Origin: ALLOWED_ORIGIN } }),
+      createBaseEnv(),
+    );
+    assert.equal(remoteOk.status, 200);
+    assert.equal((await remoteOk.json() as Array<Record<string, unknown>>).length, 2);
+    assert.ok(requests.some((url) => url === 'https://jobicy.com/api/jobs?count=100&geo=latam'));
+    assert.ok(requests.some((url) => url === 'https://remoteok.com/api'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('public job feed routes return an explicit upstream error', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response('unavailable', { status: 503 })) as typeof fetch;
+  try {
+    const response = await worker.fetch(
+      new Request('https://worker.test/api/jobs/jobicy', { headers: { Origin: ALLOWED_ORIGIN } }),
+      createBaseEnv(),
+    );
+    assert.equal(response.status, 502);
+    assert.equal(response.headers.get('Access-Control-Allow-Origin'), ALLOWED_ORIGIN);
+    assert.equal(((await response.json()) as { code: string }).code, 'JOB_SOURCE_UNAVAILABLE');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('AI and resume routes reject unauthenticated requests with 401', async () => {
   const aiReq = new Request('https://worker.test/api/ai/chat', {
     method: 'POST',
